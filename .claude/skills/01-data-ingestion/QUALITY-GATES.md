@@ -22,8 +22,9 @@ environment).
 `preflight()` (`features/src/preflight.jl`, `features/bin/preflight.jl`) passes when the
 latest run of every Rust gate with a HARD check (G0-G3, G5-G7, G9) started after the last
 lake write (`data_quality` aside) and has no FAIL, and G4 passes. It writes the report of
-every gate's checks and `reports/survivorship_caveat.json` (`SURVIVORSHIP.md` §4) whether or
-not it passes, then throws if it did not. A rebuild therefore ends with `quant-ingest gates`
+every gate's checks, `reports/survivorship_caveat.json` and the CSV of the codes the identity
+job left without a key, `reports/survivorship_unresolved.csv` (`SURVIVORSHIP.md` §4), whether
+or not it passes, then throws if it did not. A rebuild therefore ends with `quant-ingest gates`
 and then `preflight()`.
 
 `data_quality` rows are keyed `(date, source, dataset, entity, chunk,

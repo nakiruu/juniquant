@@ -1,8 +1,10 @@
 # The universe builder on synthetic inputs: windows, split-aligned market cap, percentile ties,
 # eligibility precedence, the snapshot join, point-in-time truncation and coverage statuses.
 using Features
-using Features: percentile_by_date, MIN_HISTORY
+using Features: percentile_by_date, MIN_HISTORY, edgar_coverage, unresolved_row, write_unresolved,
+    broad_universe_caveat
 using Dates
+using SHA: sha256
 using Test
 
 const S = Union{Missing,String}
@@ -248,5 +250,101 @@ row(u, f, d, prices) = only(r for r in eachindex(u.src) if prices.figi[u.src[r]]
         @test !gate_verdict(dq, "G2", DateTime(2026, 10, 13, 21)).passed  # lake rewritten since
         @test !gate_verdict(dq, "G7", DateTime(2026, 10, 13, 15)).passed
         @test gate_verdict(dq, "G9", DateTime(2026)).run_id === missing
+    end
+
+    # data_quality as preflight reads it, from rows (source, check_id, run_id, entity, chunk, status,
+    # notes).
+    dq_of(r) = (source = [x[1] for x in r], check_id = S[x[2] for x in r], run_id = [x[3] for x in r],
+                entity = [x[4] for x in r], chunk = [x[5] for x in r], status = [x[6] for x in r],
+                measured = Union{Missing,Float64}[missing for _ in r],
+                threshold = Union{Missing,Float64}[missing for _ in r], notes = S[x[7] for x in r])
+    g8, ident = "20261015T030126Z-gates", "20261013T152623Z-identity"
+    unresolved_rows = [
+        ("OpenFIGI", "*", ident, "ACW.US", "identity", "WARN",
+         "identity_unresolved: ambiguous name \"ACCURIDE\": BBG000BYC7B1 BBG000QF2TP4"),
+        ("OpenFIGI", "*", ident, "AAV.US", "identity", "WARN",
+         "identity_unresolved: no FIGI (isin Some(\"US0036872093\"), name \"ADVANTAGE OIL\")"),
+        ("OpenFIGI", "*", ident, "DR.US", "identity", "OK", "out_of_scope: Depositary Receipt"),
+        ("OpenFIGI", "*", "20261013T144820Z-identity", "OLD.US", "identity", "WARN",
+         "identity_unresolved: no FIGI (isin None, name \"OLD\")"),  # an earlier identity run
+    ]
+    edgar_rows = [
+        ("Gate", "G8", "20261013T031437Z-gates", "2010", "edgar_survivorship matched 9 of 9", "OK",
+         "matched 9 of 9"),  # an earlier run
+        ("Gate", "G8", g8, "*", "edgar_survivorship", "WARN",
+         "form.idx not landed for [\"2005q1\"]; matched 3 of 5 issuers EDGAR shows delisted (60.0%)"),
+        ("Gate", "G8", g8, "2011", "edgar_survivorship matched 2 of 3", "WARN", "matched 2 of 3"),
+        ("Gate", "G8", g8, "2010", "edgar_survivorship matched 1 of 2", "WARN", "matched 1 of 2"),
+        ("Gate", "G8", g8, "EOD:BWY", "ends_explained prices end 2010-06-16", "WARN",
+         "prices end 2010-06-16"),
+        ("Gate", "G2", "20261016T000000Z-gates", "*", "rows", "OK", "a later run of another gate"),
+    ]
+    dq = dq_of([edgar_rows; unresolved_rows])
+    header = "code,isin,name,reason"
+
+    @testset "edgar_coverage" begin
+        ec = edgar_coverage(dq)
+        @test ec.check == "G8 edgar_survivorship"
+        @test ec.run_id == g8  # the later run of G2 does not hide it
+        @test ec.by_year == [(year = 2010, matched = 1, total = 2), (year = 2011, matched = 2, total = 3)]
+        @test ec.all == (matched = 3, total = 5)  # a prefix on the note does not matter
+        @test startswith(ec.note, "form.idx not landed")
+        none = edgar_coverage(dq_of(unresolved_rows))  # no G8 run: says so, does not throw
+        @test none.run_id === nothing && none.all === nothing && isempty(none.by_year)
+        @test occursin("no G8 edgar_survivorship", none.note)
+        bare = [("Gate", "G8", g8, "*", "edgar_survivorship", "WARN", "no issuer EDGAR shows delisted")]
+        @test (e = edgar_coverage(dq_of(bare))).run_id == g8 && e.all === nothing && isempty(e.by_year)
+        bad = [("Gate", "G8", g8, "2010", "edgar_survivorship", "WARN", "matched all of them")]
+        @test_throws ErrorException edgar_coverage(dq_of(bad))
+    end
+
+    @testset "unresolved_row" begin
+        note(isin, name) = "identity_unresolved: no FIGI (isin $isin, name $name)"
+        @test unresolved_row("AAV.US", note("Some(\"US0036872093\")", "\"ADVANTAGE OIL\"")) ==
+              (code = "AAV", isin = "US0036872093", name = "ADVANTAGE OIL", reason = "no FIGI")
+        @test unresolved_row("AAC-U.US", note("None", "\"AAC U\"")) ==
+              (code = "AAC-U", isin = "", name = "AAC U", reason = "no FIGI")
+        ambiguous = "identity_unresolved: ambiguous name \"ACCURIDE\": BBG000BYC7B1 BBG000QF2TP4"
+        @test unresolved_row("ACW.US", ambiguous) == (code = "ACW", isin = "", name = "ACCURIDE",
+                                                      reason = "ambiguous name: BBG000BYC7B1 BBG000QF2TP4")
+        # Rust's {:?} escapes a quote and a backslash in a string; a name may hold a comma too.
+        debug(s) = "\"" * replace(s, "\\" => "\\\\", "\"" => "\\\"") * "\""
+        nasty = "A, \"B\" \\C"
+        r = unresolved_row("X.US", note("Some($(debug("U\"S")))", debug(nasty)))
+        @test (r.isin, r.name) == ("U\"S", nasty)
+        @test unresolved_row("ZZZ.US", "identity_unresolved: a form that is new") ==
+              (code = "ZZZ", isin = "", name = "", reason = "a form that is new")  # kept, not dropped
+    end
+
+    @testset "write_unresolved" begin
+        mktempdir() do root
+            rows = [(code = "A", isin = "", name = "PLAIN", reason = "no FIGI"),
+                    (code = "B", isin = "US1", name = "ACME, \"X\" INC", reason = "ambiguous name: F1")]
+            u = write_unresolved(root, rows)
+            path = joinpath(root, "reports", "survivorship_unresolved.csv")
+            @test readlines(path) == [header, "A,,PLAIN,no FIGI",
+                                      "B,US1,\"ACME, \"\"X\"\" INC\",ambiguous name: F1"]
+            @test u == (file = "reports/survivorship_unresolved.csv",
+                        sha256 = bytes2hex(open(sha256, path)), rows = 2)
+            @test !isfile(path * ".tmp")
+            @test write_unresolved(root, rows[1:0]).rows == 0 && readlines(path) == [header]
+        end
+    end
+
+    @testset "broad_universe_caveat" begin
+        mktempdir() do root
+            bu = broad_universe_caveat(dq, root)
+            @test bu.identity_run == ident
+            @test bu.identity_unresolved_codes == 2  # neither the OK row nor the earlier run
+            @test length(bu.edgar_coverage.by_year) == 2
+            path = joinpath(root, bu.unresolved_codes.file)
+            @test bu.unresolved_codes.rows == 2
+            @test bu.unresolved_codes.sha256 == bytes2hex(open(sha256, path))
+            @test readlines(path) == [header, "AAV,US0036872093,ADVANTAGE OIL,no FIGI",
+                                      "ACW,,ACCURIDE,ambiguous name: BBG000BYC7B1 BBG000QF2TP4"]
+            none = broad_universe_caveat(dq_of(edgar_rows), root)  # no identity run
+            @test none.identity_run === missing && none.identity_unresolved_codes == 0
+            @test none.unresolved_codes.rows == 0 && readlines(path) == [header]
+        end
     end
 end

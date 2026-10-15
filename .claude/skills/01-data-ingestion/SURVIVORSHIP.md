@@ -189,7 +189,8 @@ M of N`, WARN under 90%) and the share of all issuers (`entity = *`). First meas
 2026-10-13 lake: 4,101 of 5,654 issuers (72.5%), every year under 90%, from 62.8% (2009) to
 84.7% (2021). The audit's years, 2006-2017, give 2,389 of 3,402 (70.2%) where it found
 41-55%. The match is by CIK and name only: a company that has no CIK in `security_master`
-and a different name in EODHD than in EDGAR counts as missing.
+and a different name in EODHD than in EDGAR counts as missing. `preflight()` copies the
+result into the caveat (`broad_universe.edgar_coverage`, below).
 
 **Label counts.** The panel build adds, per year and horizon, the number of
 labels by `label_flag` (`bankrupt`, `acquired`, `survivorship_gap`,
@@ -206,8 +207,9 @@ such) so a reader sees the order of magnitude of the worst plausible effect.
 
 The panel build writes `reports/survivorship_caveat.json`. Its first stage, `preflight()`
 (2026-10-14), writes the gates passed, the thresholds, the yearly table of gate G4 (from the
-first archived snapshot, D20) and, for the broad universe, the count of EODHD codes the
-latest identity run left without a key (`broad_universe`); the panel build adds `labels`
+first archived snapshot, D20) and, for the broad universe (`broad_universe`), the count of
+EODHD codes the latest identity run left without a key, the list of those codes (a CSV beside
+the caveat, with its hash) and the EDGAR coverage of gate G8; the panel build adds `labels`
 and `bias_bound`:
 
 ```json
@@ -226,8 +228,20 @@ and `bias_bound`:
                    "symbol_reused": 0, "identity_unresolved": 0, "internal_gaps": 0,
                    "complete": 0}}
   ],
-  "broad_universe": {"identity_run": "20261013T152623Z-identity",
-                     "identity_unresolved_codes": 0},
+  "broad_universe": {
+    "identity_run": "20261013T152623Z-identity",
+    "identity_unresolved_codes": 0,
+    "edgar_coverage": {
+      "check": "G8 edgar_survivorship",
+      "run_id": "20261015T034255Z-gates",
+      "by_year": [{"year": 2006, "matched": 0, "total": 0}],
+      "all": {"matched": 0, "total": 0},
+      "note": "matched 0 of 0 issuers EDGAR shows delisted (0.0%)"
+    },
+    "unresolved_codes": {"file": "reports/survivorship_unresolved.csv",
+                         "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                         "rows": 0}
+  },
   "labels": {"63d": {"by_year": {"2012": {"bankrupt": 0, "acquired": 0,
              "survivorship_gap": 0, "immature": 0, "data_gap": 0}}}},
   "bias_bound": {"r_missing": [-1.0, -0.5, 0.0], "by_year": {}},
@@ -238,6 +252,21 @@ and `bias_bound`:
 (The zeros are placeholders; the values come from the first run. `by_reason` splits the
 missing member days by the member's `gap_reason`, else its `coverage_status`: a `complete`
 member may miss up to 2% of its days.)
+
+`broad_universe.edgar_coverage` is the result of "Against EDGAR" above, read from the latest run
+of `quant-ingest gates` that has `edgar_survivorship` rows (a later run of other gates does not
+hide them; `run_id` names it): `by_year` has the matched and total issuers per year of the
+Form 25, `all` the aggregate row's, and `note` its note, which names any `form.idx` quarter
+that did not land. With no such run, `by_year` is empty, `run_id` and `all` are null and `note`
+says so; `preflight()` does not fail on it, the measure is WARN-only.
+
+`broad_universe.unresolved_codes` is the list that ADR 0001 promises for the codes the
+identity job left without a key: `preflight()` writes one line for each `identity_unresolved`
+note of the latest identity run (7,298 on the 2026-10-13 lake) to
+`reports/survivorship_unresolved.csv`, sorted by `code`, under the header
+`code,isin,name,reason`, and records the file's `sha256` and `rows`. `isin` is empty when the
+note has none, `name` is the normalized name the note quotes, and `reason` is `no FIGI` or
+`ambiguous name:` with the candidate FIGIs. Fields that contain a comma or a quote are quoted.
 
 **It is attached to every training and evaluation artifact.** A model
 directory under `models/` contains a copy `SURVIVORSHIP_CAVEAT.json` and the

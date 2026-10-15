@@ -114,10 +114,139 @@ end
 """A UTC `DateTime` as ISO 8601 with its zone (`2026-10-14T17:15:03Z`)."""
 utc(t) = Dates.format(t, "yyyy-mm-ddTHH:MM:SS") * "Z"
 
-function write_json(path, x)
+"""Write `path` through `f(io)`: to `path.tmp`, then an atomic rename (the lake writer's way)."""
+function write_atomic(f, path)
     tmp = path * ".tmp"
-    open(io -> JSON3.pretty(io, JSON3.write(x)), tmp, "w")
+    open(f, tmp, "w")
     mv(tmp, path; force = true)
+end
+
+write_json(path, x) = write_atomic(io -> JSON3.pretty(io, JSON3.write(x)), path)
+
+"""What the caveat's `edgar_coverage` reports: gate G8, chunk `edgar_survivorship`."""
+const EDGAR_CHECK = "G8 edgar_survivorship"
+
+"""The CSV of the EODHD codes the identity job left without a key, under the quant root."""
+const UNRESOLVED_CSV = "reports/survivorship_unresolved.csv"
+
+"""
+`(matched, total)` from a `matched M of N` anywhere in `note` (G8 may prefix it), else `nothing`.
+"""
+function matched_of(note::AbstractString)
+    m = match(r"matched (\d+) of (\d+)", note)
+    return m === nothing ? nothing : (matched = parse(Int, m[1]), total = parse(Int, m[2]))
+end
+
+"""
+    edgar_coverage(dq) -> NamedTuple
+
+The EDGAR benchmark of the lake's survivorship (SURVIVORSHIP.md §4), read from gate G8
+`edgar_survivorship` in `data_quality` (columns as [`gate_verdict`]). It takes the latest run that
+has such rows: a run holds only the gates it was asked for, so a later run of other gates does not
+hide them. `by_year` is `(year, matched, total)` per year of the Form 25, oldest first, from the
+rows whose entity is a year (a row without `matched M of N` throws); `all` is the same pair from
+the aggregate row (`entity = *`), and `note` its note, which names any form.idx quarter that did not
+land. Without a G8 run `run_id` and `all` are `nothing`, `by_year` is empty and `note` says so.
+
+# Example
+```julia
+edgar_coverage(dq).all  # (matched = 4101, total = 5654)
+```
+"""
+function edgar_coverage(dq)
+    entity(i) = String(coalesce(dq.entity[i], ""))
+    note(i) = String(coalesce(dq.notes[i], ""))
+    rows = [i for i in eachindex(dq.run_id) if coalesce(dq.check_id[i], "") == "G8" &&
+            startswith(coalesce(dq.chunk[i], ""), "edgar_survivorship")]
+    if isempty(rows)
+        none = "no G8 edgar_survivorship row in data_quality; run quant-ingest gates"
+        return (check = EDGAR_CHECK, run_id = nothing, by_year = NamedTuple[], all = nothing, note = none)
+    end
+    run = maximum(String(dq.run_id[i]) for i in rows)
+    rows = [i for i in rows if dq.run_id[i] == run]
+    function year_row(i)
+        m = matched_of(note(i))
+        m === nothing && error("G8 edgar_survivorship $run, $(entity(i)): no 'matched M of N' in '$(note(i))'")
+        return (year = parse(Int, entity(i)), matched = m.matched, total = m.total)
+    end
+    years = [year_row(i) for i in rows if occursin(r"^\d{4}$", entity(i))]
+    agg = [note(i) for i in rows if entity(i) == "*" && dq.chunk[i] == "edgar_survivorship"]
+    overall = isempty(agg) ? "" : first(agg)
+    return (check = EDGAR_CHECK, run_id = run, by_year = sort!(years; by = y -> y.year),
+            all = matched_of(overall), note = overall)
+end
+
+# The two notes of identity.rs (`Unresolved::NoMatch`, `::Ambiguous`) quote the isin and the name
+# with Rust's `{:?}`: in double quotes, a quote and a backslash escaped.
+const NO_FIGI = r"""^identity_unresolved: no FIGI \(isin (?:None|Some\("((?:[^"\\]|\\.)*)"\)), name "((?:[^"\\]|\\.)*)"\)$"""
+const AMBIGUOUS = r"""^identity_unresolved: ambiguous name "((?:[^"\\]|\\.)*)": (.*)$"""
+
+"""`s` without the escapes of Rust's `{:?}` on a string: `\\"` and `\\\\`."""
+unrust(s::AbstractString) = replace(s, "\\\"" => "\"", "\\\\" => "\\")
+
+"""
+    unresolved_row(entity, note) -> NamedTuple
+
+One `identity_unresolved` row of the identity job (`entity` is `<code>.US`) as the CSV row
+`(code, isin, name, reason)`. A note reads `no FIGI (isin Some("US..."), name "...")` (`isin None`
+is an empty `isin`) or `ambiguous name "...": <FIGI> <FIGI>` (no isin). `reason` is `no FIGI` or
+`ambiguous name: ` and the candidate FIGIs. A note of any other form keeps its row, with its text
+after `identity_unresolved: ` as the `reason`.
+
+# Example
+```julia
+unresolved_row("AAC-U.US", "identity_unresolved: no FIGI (isin None, name \\"AAC U\\")")
+```
+"""
+function unresolved_row(entity::AbstractString, note::AbstractString)
+    code = String(chopsuffix(entity, ".US"))
+    row(isin, name, reason) = (code = code, isin = unrust(isin), name = unrust(name), reason = reason)
+    if (m = match(NO_FIGI, note)) !== nothing
+        return row(something(m[1], ""), m[2], "no FIGI")
+    elseif (m = match(AMBIGUOUS, note)) !== nothing
+        return row("", m[1], "ambiguous name: " * m[2])
+    end
+    return (code = code, isin = "", name = "", reason = String(chopprefix(note, "identity_unresolved: ")))
+end
+
+"""A CSV field (RFC 4180): quoted when it holds a comma, a quote or a line break, quotes doubled."""
+function csv_field(s::AbstractString)
+    return occursin(r"[\",\r\n]", s) ? "\"" * replace(s, "\"" => "\"\"") * "\"" : String(s)
+end
+
+"""
+    write_unresolved(root, rows) -> NamedTuple
+
+Write `rows` (from [`unresolved_row`]) to `<root>/reports/survivorship_unresolved.csv`, atomically,
+under the header `code,isin,name,reason`. Returns `(file, sha256, rows)`: the path under `root`,
+the hex SHA-256 of the file and its number of data rows.
+"""
+function write_unresolved(root::AbstractString, rows::AbstractVector)
+    text = "code,isin,name,reason\n" * join(join(map(csv_field, r), ",") * "\n" for r in rows)
+    path = joinpath(root, UNRESOLVED_CSV)
+    mkpath(dirname(path))
+    write_atomic(io -> write(io, text), path)
+    return (file = UNRESOLVED_CSV, sha256 = bytes2hex(sha256(text)), rows = length(rows))
+end
+
+"""
+    broad_universe_caveat(dq, root) -> NamedTuple
+
+The `broad_universe` section of the survivorship caveat (SURVIVORSHIP.md §4). The broad universe
+(D20) has no membership history, so its price gap is the identity job's and EDGAR's: the latest
+`*-identity` run, the EODHD codes it left without a key (its `identity_unresolved` notes), counted
+and listed in a CSV ([`write_unresolved`] writes it under `root`; the caveat carries its hash), and
+the EDGAR benchmark ([`edgar_coverage`]).
+"""
+function broad_universe_caveat(dq, root::AbstractString)
+    ids = [i for i in eachindex(dq.run_id) if endswith(String(dq.run_id[i]), "-identity")]
+    id_run = isempty(ids) ? missing : maximum(String(dq.run_id[i]) for i in ids)
+    unresolved(i) = dq.run_id[i] == id_run &&
+                    startswith(coalesce(dq.notes[i], ""), "identity_unresolved")
+    rows = [unresolved_row(coalesce(dq.entity[i], ""), dq.notes[i]) for i in ids if unresolved(i)]
+    sort!(rows; by = r -> r.code)
+    return (identity_run = id_run, identity_unresolved_codes = length(rows),
+            edgar_coverage = edgar_coverage(dq), unresolved_codes = write_unresolved(root, rows))
 end
 
 """
@@ -126,9 +255,11 @@ end
 Stage 0 of the panel build (02-panel-construction §3). Every Rust gate with a HARD check
 ([`RUST_GATES`]) must have a latest run that started after the last lake write and has no
 `FAIL` ([`gate_verdict`]); G4 is evaluated here ([`g4`], thresholds from `[survivorship]` in
-`quality_gates.toml`). Writes `reports/gates/<run_id>.json` (every gate's checks) and
-`reports/survivorship_caveat.json` (SURVIVORSHIP.md §4; the panel build adds the label
-counts and the bias bound), then throws if a HARD gate failed or is stale.
+`quality_gates.toml`). Writes `reports/gates/<run_id>.json` (every gate's checks),
+`reports/survivorship_unresolved.csv` (the EODHD codes the identity job left without a key) and
+`reports/survivorship_caveat.json` (SURVIVORSHIP.md §4: it carries the CSV's hash and G8's EDGAR
+coverage, [`broad_universe_caveat`]; the panel build adds the label counts and the bias bound),
+then throws if a HARD gate failed or is stale.
 
 # Returns
 `(passed = true, report, caveat)`: the two paths.
@@ -174,11 +305,9 @@ function preflight(; config::AbstractString = ENV["QUANT_CONFIG"],
     gates = [verdicts; (gate = "G4", run_id = run_id, fresh = true,
                         passed = all(c -> c.status != "FAIL", checks), checks = checks)]
     passed = all(g -> g.passed, gates)
-    # The broad universe's price gap is the identity job's count (SURVIVORSHIP.md, D20).
-    ids = [i for i in eachindex(dq.run_id) if endswith(String(dq.run_id[i]), "-identity")]
-    id_run = isempty(ids) ? missing : maximum(String(dq.run_id[i]) for i in ids)
-    unresolved = count(i -> dq.run_id[i] == id_run &&
-                            startswith(coalesce(dq.notes[i], ""), "identity_unresolved"), ids)
+    # The broad universe's price gap is the identity job's count and list, and EDGAR's measure
+    # (SURVIVORSHIP.md, D20); this writes the list's CSV too.
+    broad = broad_universe_caveat(dq, root)
     snap = isempty(holdings.snapshot_date) ? "none" :
            "$(minimum(holdings.snapshot_date)) (usable $first_day)"
     member = isempty(years) ? "no member day falls on or before the data end yet" :
@@ -186,7 +315,8 @@ function preflight(; config::AbstractString = ENV["QUANT_CONFIG"],
     text = "SURVIVORSHIP CAVEAT (data end $data_end): prices come from EODHD alone (G10 not " *
            "applicable). IWF/IWP membership exists from the first archived snapshot, $snap: " *
            "$member. Training uses the broad universe (D20), which has no membership history: " *
-           "the identity run $(coalesce(id_run, "none")) left $unresolved EODHD codes without " *
+           "the identity run $(coalesce(broad.identity_run, "none")) left " *
+           "$(broad.identity_unresolved_codes) EODHD codes without " *
            "a key (no FIGI, no training-only key; not all of them in-scope companies), whose " *
            "prices are not in the lake. The label censoring counts and the bias " *
            "bound come with the panel build."
@@ -200,8 +330,7 @@ function preflight(; config::AbstractString = ENV["QUANT_CONFIG"],
                         price_source = "eodhd", other_price_sources = String[],
                         gates_passed = sort!([g.gate for g in gates if g.passed]),
                         thresholds = thresholds, years = years,
-                        broad_universe = (identity_run = id_run,
-                                          identity_unresolved_codes = unresolved),
+                        broad_universe = broad,
                         labels = Dict{String,Any}(),
                         bias_bound = (r_missing = [-1.0, -0.5, 0.0], by_year = Dict{String,Any}()),
                         text = text))

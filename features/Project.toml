@@ -9,6 +9,7 @@ Dates = "ade2ca70-3891-5945-98fb-dc099432e06a"
 JSON3 = "0f8b85d8-7281-11e9-16c2-39a750bddbf1"
 LakeIO = "7cbf4f88-d04f-4afa-8b38-9ab6dc1c04df"
 NYSECalendar = "76785e91-df8d-46fd-900f-0059955db495"
+SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
 TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 
 [compat]

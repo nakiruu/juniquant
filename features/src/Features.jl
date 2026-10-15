@@ -15,6 +15,7 @@ module Features
 using Arrow
 using Dates
 using JSON3
+using SHA: sha256
 using TOML
 using LakeIO
 using NYSECalendar
