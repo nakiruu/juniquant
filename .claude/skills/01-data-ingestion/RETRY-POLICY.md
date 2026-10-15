@@ -48,6 +48,7 @@ constants.
 | SEC EDGAR | 1s | 5 | 60s (a 403/429 from SEC may mean a temporary IP block: stop the source for the run) |
 | FRED / ALFRED | 1s | 3 | 120s |
 | iShares | 5s | 2 | 300s |
+| Nasdaq Trader | 5s | 3 | 300s |
 
 Bulk downloads (SEC zips) retry the interrupted `Range` request, up to 5
 attempts, backoff 5s.

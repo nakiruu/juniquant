@@ -10,8 +10,9 @@ description: Fetching raw data from EODHD (prices), SEC EDGAR, FRED/ALFRED
 
 # Data Ingestion
 
-Four sources feed this system: EODHD for prices (paid, DECISIONS D15), and SEC
-EDGAR, FRED (with its archival twin ALFRED) and iShares, which are free. EODHD
+Five sources feed this system: EODHD for prices (paid, DECISIONS D15), and SEC
+EDGAR, FRED (with its archival twin ALFRED), iShares and the Nasdaq Trader
+symbol directories, which are free. EODHD
 is the only paid source, and there is **no Python**:
 ingestion is Rust over direct HTTP (`ingest/`), analytics are Julia, checks
 are Julia, Rust, SQL (DuckDB) and bash. Each source has different rate
@@ -42,6 +43,7 @@ keeps delisted tickers, and its coverage of past delistings is quantified
 | SEC EDGAR | Filings, XBRL facts, 8-K items, Form 25/15, identifiers | Event (filing) | `User-Agent` with a real email |
 | FRED / ALFRED | Macro series with vintages | Daily / on release | Free API key |
 | iShares | ETF holdings (IWF, IWP) by as-of date | Monthly at minimum | None |
+| Nasdaq Trader | Symbol directories of the US exchanges (`nasdaqlisted.txt`, `otherlisted.txt`), the latest file only | Daily (files created about 18:01 ET) | None |
 
 `SOURCES.md` has the endpoints, parameters, parsing and quirks. Items marked
 "verify" in that file were written from memory of the services and must be

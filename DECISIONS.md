@@ -38,7 +38,7 @@ in the skills.
 | # | Decision |
 |---|---|
 | D1 | Probe P7 (iShares history depth) runs first; the universe start follows its result; today's membership is never used for past dates. |
-| D2 | Month-end snapshots, plus one after the June Russell reconstitution, plus extra snapshots after large holdings turnover (`config/quality_gates.toml`). |
+| D2 | Month-end snapshots, plus one after the June Russell reconstitution, plus extra snapshots after large holdings turnover (`config/quality_gates.toml`). **Amended 2026-10-14 (owner): daily check.** From 2026-10-14 the snapshot is checked daily (owner, 2026-10-14) and every new as-of date is kept; the month-end snapshots and the extra snapshots above are a subset of it. Run by `ops/daily.sh` (`docs/operations.md`). |
 | D3 | Survivorship report always produced; WARN above 2% missing member-days in any year; above 10% a model is not promoted without owner acknowledgement. |
 | D4 | Multi-class shares: sum of cover-page shares (default kept). |
 | D5 | Auditor trigger only on an actual resignation or declined re-election (8-K 4.01 text rule); covenant breach via 8-K 2.04 as a labelled proxy; going-concern, analyst revisions and WACC inputs inactive. |

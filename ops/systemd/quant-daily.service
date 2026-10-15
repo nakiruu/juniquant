@@ -1,0 +1,7 @@
+[Unit]
+Description=Archive the iShares and Nasdaq Trader files, then gates G1 and G5
+
+[Service]
+Type=oneshot
+ExecStart=/opt/juniquant/ops/daily.sh
+TimeoutStartSec=2h

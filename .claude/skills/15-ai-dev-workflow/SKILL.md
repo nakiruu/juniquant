@@ -282,9 +282,7 @@ This system runs on Unraid. The following conventions apply.
 - Host access to custom networks: enabled.
 
 ### Scheduling
-- All scheduled jobs are Unraid User Scripts, not crontab.
-- Scripts invoke `docker exec` against the relevant container.
-- Never run long jobs directly on the host. Always inside a container.
+This box runs Debian natively (owner, 2026-10-12). Scheduled jobs are systemd user timers from `ops/systemd/`, installed per `docs/operations.md`, with linger on. A job runs under `flock $QUANT_STATE/locks/jobs.lock`, and so does every manual lake rebuild. The Unraid conventions apply to a later Unraid deployment.
 
 ### GPU
 - If Nvidia-Driver plugin is installed, pass GPU UUID to quant-core.

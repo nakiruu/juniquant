@@ -5,12 +5,18 @@ at the end of every work session. The build order and quality bar are in
 [`INFRASTRUCTURE-PLAN.md`](INFRASTRUCTURE-PLAN.md); the specification is in
 [`../.claude/skills/`](../.claude/skills/).
 
-_Last updated: 2026-10-11, branch `i2-probes`._
+_Last updated: 2026-10-14, branch `steps-1-7`._
 
-**Current phase: I2, ingestion and the 15+ year backfill.** Foundation and shared contracts
-(I0, I1) are done and merged. Probes P1-P6 are run, the common ingest infrastructure is built,
-and the EODHD price worker (W5) is written and under test but not yet committed. Nothing
-downstream of the lake (panel, models, portfolio, execution) exists yet.
+**Current phase: I2, ingestion and the 15+ year backfill, up to the owner's review of the
+survivorship report.** Foundation and shared contracts (I0, I1) are done and merged. Probes
+P1-P6 are run and the common ingest infrastructure is built. On 2026-10-14 every quality gate
+G0-G9 was built, and `preflight()` passes on the lake of 2026-10-13 (data end 2026-10-09), in
+commits `caaba32` and `3337c25`. The branch `design-security-id` (38 commits) was pushed the
+same day. The plan for the next steps is
+[`superpowers/plans/2026-10-14-steps-1-7.md`](superpowers/plans/2026-10-14-steps-1-7.md), on
+branch `steps-1-7`: I2 closes when the owner reviews the survivorship report (plan Step 2), and
+I3 (the panel) is next after Steps 2-5. Nothing downstream of the lake (panel, models,
+portfolio, execution) exists yet.
 
 Legend: **Done** = implemented, tested, merged to `main`. **WIP** = code exists but is not
 merged, or is not yet exercised against the live source. **Spec only** = specified in a skill,
@@ -22,8 +28,8 @@ no implementation (skill `scripts/` hold non-normative sketches).
 |---|---|---|
 | I0 | Repository foundation: Cargo and Julia workspaces, strict lints, `make check`, CI, pre-commit constitution hook | **Done** |
 | I1 | Shared contracts: `symbols`, `calendar`, `lake`, schema registry, Julia `NYSECalendar` and `LakeIO` | **Done** (merged 2026-10-11) |
-| I2 | Probes, common ingest infrastructure, per-source workers, the backfill | **In progress** (table below) |
-| I3 | Universe and panel (Julia) | Spec only |
+| I2 | Probes, common ingest infrastructure, per-source workers, the backfill | **In progress**; closes when the owner reviews the survivorship report (plan Step 2); components below |
+| I3 | Universe and panel (Julia) | Spec only; next after plan Steps 2-5 |
 | I4 | GSPQR training, TCP, EVT, regime | Spec only |
 | Later | Portfolio, CPCV backtest, ledger, dashboard, execution | Spec only |
 
@@ -38,12 +44,12 @@ no implementation (skill `scripts/` hold non-normative sketches).
 | Julia lake access | [`julia/LakeIO`](../julia/LakeIO/src/LakeIO.jl) | **Done** | Goes through the Rust `lake-io` binary over Arrow IPC |
 | Probe harness, probes P1-P6 | [`ingest/src/probe/`](../ingest/src/probe/), [`probes/`](probes/README.md) | **Done** | Results recorded; open items below |
 | Common ingest infrastructure | [`ingest/src/infra/`](../ingest/README.md) | **Done** | Landing zone, manifest, rate buckets, retry, stage and compact, quality log |
-| W5 EODHD prices, splits, dividends | `ingest/src/eodhd.rs`, `quant-ingest eodhd backfill` | **WIP** | Written, unit and mock-server tests pass; uncommitted; no live backfill recorded yet |
+| W5 EODHD prices, splits, dividends | `ingest/src/eodhd.rs`, `quant-ingest eodhd backfill` | **WIP** | Committed and run in full: the lake of 2026-10-13 (data end 2026-10-09) passes `preflight()`; on `design-security-id`, not merged to `main` |
 | W6 EDGAR (fundamentals, filing events, delistings, CIK side of `security_master`) | | Spec only | Bulk file format settled by P5 |
 | W7 FRED / ALFRED (`macro`) | | Spec only | Vintage behaviour settled by P6 |
-| W8 iShares holdings (`etf_holdings`) | | Spec only | Blocked on probe P7 (history depth, DECISIONS D1) |
-| W9 Listings (`listings`) | | Spec only | The daily Nasdaq Trader files should be archived from the first day the fetcher exists (DECISIONS D13) |
-| Quality gates G0-G10 | `config/quality_gates.toml` | Spec only | Thresholds exist; the gate runner does not |
+| W8 iShares holdings (`etf_holdings`) | `quant-ingest ishares snapshot` | **WIP** | Fails loudly and heals G1 and G5 (`6dbcad3`, `daf9657`); runs daily at 21:00 New York time from a systemd timer ([`operations.md`](operations.md)) |
+| W9 Listings (`listings`) | `quant-ingest listings archive` | **WIP** | Raw archive of the Nasdaq Trader symbol directories since 2026-10-14 (`cd3570c`), daily from the same timer; the parse into `listings` is a later replay of the raw files (DECISIONS D13) |
+| Quality gates G0-G9 | `ingest/src/gates.rs`, `features/src/preflight.jl`, `config/quality_gates.toml` | **WIP** | All built 2026-10-14 (`caaba32`, `3337c25`); `preflight()` passes on the lake of 2026-10-13 (data end 2026-10-09); G10 applies only with a second price source |
 | Panel, models, regime, overlay, portfolio, backtest, ledger, trade summary | | Spec only | |
 | Execution, lock monitor, audit journal, Schwab client | | Spec only | The calendar and symbol crates are the only parts built; the lock rule has golden fixtures and Julia oracles |
 | Dashboard | | Spec only | |
@@ -84,16 +90,21 @@ uncommitted W5 code (checked 2026-10-11).
 
 **Documentation debt**
 
-- `docs/operations.md` (Unraid deployment, schedule, backups, halts) is planned for the
-  execution phase.
+- [`operations.md`](operations.md) covers the daily timer; the Unraid deployment, backups and
+  halts are planned for the execution phase.
 - `docs/data.md` will gain a generated dataset table from `schemas/registry.json`.
 - `docs/adr/` is empty: no non-constitutional decision has needed a record beyond `DECISIONS.md`.
 
 ## Next steps
 
-1. Commit and review W5; run a small live backfill (`--codes`, `--limit`), then the full one.
-2. Run P7, then build W8 and W9; build W6 and W7 (independent of each other).
-3. Implement the quality gate runner; review the coverage and survivorship reports with the owner.
-4. Phase I3: universe and panel.
+The plan is [`superpowers/plans/2026-10-14-steps-1-7.md`](superpowers/plans/2026-10-14-steps-1-7.md).
+
+1. Step 1 (this branch): `ishares snapshot` fails loudly and heals G1 and G5, the Nasdaq Trader
+   files are archived raw, and the daily timer runs both. Its first two weeks are checked as
+   [`operations.md`](operations.md) says; the October month-end file must not be missed.
+2. Step 2: survivorship measured against EDGAR; the owner reviews the report, which closes I2.
+3. Steps 3-5: spin-off share counts, revenue TTM across tags and filers, and the owner decisions
+   O7-O11 written into `DECISIONS.md` and the skills.
+4. Phase I3: the panel (plan Step 6), then I4 (plan Step 7).
 
 See also the 2026-10-10 [session handoff](../handoff101026.md) (historical).

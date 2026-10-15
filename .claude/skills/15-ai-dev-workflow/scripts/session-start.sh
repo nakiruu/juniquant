@@ -67,6 +67,12 @@ else
   git status --porcelain | head -5 | sed 's/^/         /'
 fi
 
+# 10. Daily timer (docs/operations.md): warn only, never fails the script
+systemctl --user is-active --quiet quant-daily.timer && ok "quant-daily.timer active" || warn "quant-daily.timer not active: see docs/operations.md"
+if systemctl --user is-failed --quiet quant-daily.service; then
+  warn "quant-daily.service failed: run journalctl --user -u quant-daily -n 50"
+fi
+
 echo
 echo "Next: read .claude/skills/00-construction/SKILL.md, then the skill for your layer;"
 echo "run 'make check' before claiming anything is done."

@@ -637,7 +637,7 @@ Rows: ~5K/year in steady state, plus about 5K from the backfill (one aggregate r
 | Column | Type | Nullable | Notes |
 |---|---|---|---|
 | `date` | `date32` | no | Run date (ET) |
-| `source` | `utf8` | no | `EODHD` / `Yahoo` / `SEC` / `FRED` / `Schwab` / `iShares` / `Gate` (rows written by the quality-gate run, `01-data-ingestion/QUALITY-GATES.md`) |
+| `source` | `utf8` | no | `EODHD` / `Yahoo` / `SEC` / `FRED` / `OpenFIGI` / `Schwab` / `iShares` / `NasdaqTrader` / `Gate` (rows written by the quality-gate run, `01-data-ingestion/QUALITY-GATES.md`) |
 | `dataset` | `utf8` | no | |
 | `tickers_expected` | `int32` | no | Entities expected in this row's scope (1 for a per-entity row) |
 | `tickers_received` | `int32` | no | |
