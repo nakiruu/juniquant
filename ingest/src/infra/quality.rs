@@ -86,6 +86,23 @@ impl QualityLog {
         self.lock().push((row, None));
     }
 
+    /// Record a failure for a chunk the fetcher already logged `Ok`: its body landed as data (any
+    /// non-empty 2xx does) and the parser then rejected it. A run has one row per chunk (the
+    /// table's primary key, and the lake rejects a batch that repeats it), so `row` takes the
+    /// place of the chunk's fetch row; a chunk with none gets `row` added.
+    pub fn replace(&self, row: Row) {
+        let same = |r: &Row| {
+            r.source == row.source
+                && r.dataset == row.dataset
+                && r.entity == row.entity
+                && r.chunk == row.chunk
+        };
+        let mut rows = self.lock();
+        // A gate row has its own `check_id`, so it is another key.
+        rows.retain(|(r, check)| check.is_some() || !same(r));
+        rows.push((row, None));
+    }
+
     /// Record a gate result.
     pub fn push_gate(&self, row: Row, check: Check) {
         self.lock().push((row, Some(check)));
@@ -237,5 +254,57 @@ mod tests {
             .read_dataset("data_quality", Some(&["status"]), &[], None)
             .unwrap();
         assert_eq!(back.num_rows(), 3);
+    }
+
+    #[test]
+    fn replace_takes_the_place_of_the_fetch_row_of_a_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = lake::Registry::load(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../schemas/registry.json"),
+        )
+        .unwrap();
+        let lake = lake::Lake::new(dir.path().join("lake"), dir.path().join("locks"), registry);
+        let log = QualityLog::new("test", NaiveDate::from_ymd_opt(2026, 10, 14).unwrap());
+        let (d14, d15) = ("latest-2026-10-14", "latest-2026-10-15");
+        let row = |entity: &str, chunk: &str, level, notes: Option<&str>| Row {
+            source: "iShares",
+            dataset: "etf_holdings".into(),
+            entity: entity.into(),
+            chunk: chunk.into(),
+            level,
+            attempts: 1,
+            notes: notes.map(Into::into),
+        };
+        // The fetcher logged IWF's 200 body as OK; IWP's fetch failed.
+        log.push(row("IWF", d14, Level::Ok, None));
+        log.push(row("IWP", d14, Level::Fail, Some("HTTP 503")));
+        // Another `check_id` is another key: a gate row of the same names stays.
+        let check = Check {
+            id: "G5",
+            measured: None,
+            threshold: None,
+        };
+        log.push_gate(row("IWF", d14, Level::Ok, None), check);
+        // IWF's body did not parse. A run has one row per chunk, so the failure replaces the
+        // OK row; a chunk with no row of this run gets one.
+        let bad = Some("not a holdings file");
+        log.replace(row("IWF", d14, Level::Fail, bad));
+        log.replace(row("IWF", d15, Level::Fail, bad));
+        assert_eq!(
+            log.rows(),
+            [
+                row("IWP", d14, Level::Fail, Some("HTTP 503")),
+                row("IWF", d14, Level::Ok, None),
+                row("IWF", d14, Level::Fail, bad),
+                row("IWF", d15, Level::Fail, bad),
+            ]
+        );
+        // The lake rejects a batch that repeats a key: an OK beside the FAIL of one chunk would
+        // lose the run's rows.
+        log.write(&lake).unwrap();
+        let back = lake
+            .read_dataset("data_quality", Some(&["status"]), &[], None)
+            .unwrap();
+        assert_eq!(back.num_rows(), 4);
     }
 }

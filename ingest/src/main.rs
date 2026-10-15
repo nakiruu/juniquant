@@ -452,7 +452,9 @@ fn load_figis(lake: &lake::Lake) -> Result<std::collections::BTreeMap<String, St
 ///
 /// Both funds are tried. A fund that is not fetched or does not parse (a 200 HTML page) is
 /// reported at the end as an error, after the other fund is compacted; a good file closes that
-/// fund's earlier failed days (`Manifest::supersede_failed`).
+/// fund's earlier failed days (`Manifest::supersede_failed`). A fatal fetch error (a refusal, a
+/// disk error) stops the source, so the funds after it are not tried, but what is staged is still
+/// compacted and `data_quality` still written.
 fn ishares_snapshot() -> Result<(), String> {
     use ingest::ishares;
     let Setup {
@@ -505,7 +507,13 @@ fn ishares_snapshot() -> Result<(), String> {
             dataset: "etf_holdings",
             empty_is_gone: false,
         };
-        rt.block_on(fetcher.fetch(&r)).map_err(|e| e.to_string())?;
+        if let Err(e) = rt.block_on(fetcher.fetch(&r)) {
+            // Fatal (a refusal, a disk error): the source stops, so IWP is not tried after IWF.
+            // What is staged is still compacted and the quality rows, the refusal's FAIL row
+            // included, still written below.
+            failed.push(format!("{etf}: {e}"));
+            break;
+        }
         let key = ("ishares", *etf, chunk.as_str());
         let Some((path, sha, at)) = manifest.landed(key).map_err(|e| e.to_string())? else {
             failed.push(format!("{etf}: not fetched (see data_quality)"));
@@ -516,11 +524,7 @@ fn ishares_snapshot() -> Result<(), String> {
         let snap = match ishares::parse(&body) {
             Ok(snap) => snap,
             Err(why) => {
-                // A 200 that is no holdings file (an HTML page): the chunk goes back to `failed`,
-                // so a re-run fetches it again and G5 never reads the body.
-                manifest
-                    .failed(key, Some(200), &why)
-                    .map_err(|e| e.to_string())?;
+                ishares_unparsed(&manifest, &quality, key, &why).map_err(|e| e.to_string())?;
                 failed.push(format!("{etf}: {why}"));
                 continue;
             }
@@ -569,6 +573,33 @@ fn ishares_snapshot() -> Result<(), String> {
     } else {
         Err(format!("ishares: not snapshotted: {}", failed.join("; ")))
     }
+}
+
+/// `ishares::parse` rejected a body the fetcher landed as data (any non-empty 200 is), an HTML
+/// page say. The chunk goes back to `failed`, so a re-run fetches it again and G5 never reads the
+/// body, and `data_quality` gets a FAIL row in place of the fetcher's OK row.
+///
+/// # Errors
+///
+/// SQLite errors.
+fn ishares_unparsed(
+    manifest: &Manifest,
+    quality: &QualityLog,
+    key: ingest::infra::manifest::Key<'_>,
+    why: &str,
+) -> Result<(), rusqlite::Error> {
+    use ingest::infra::quality::{Level, Row};
+    manifest.failed(key, Some(200), why)?;
+    quality.replace(Row {
+        source: SourceSpec::ISHARES.label,
+        dataset: "etf_holdings".into(),
+        entity: key.1.to_owned(),
+        chunk: key.2.to_owned(),
+        level: Level::Fail,
+        attempts: 1,
+        notes: Some(why.to_owned()),
+    });
+    Ok(())
 }
 
 /// The SEC fetcher: `User-Agent` with the contact email (`SOURCES.md` SEC EDGAR).
@@ -2542,9 +2573,15 @@ fn edgar_daily() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use ingest::infra::manifest::{ChunkRow, Status};
+    #![allow(clippy::unwrap_used, reason = "test")]
 
-    use super::g5_chunks;
+    use chrono::{NaiveDate, Utc};
+    use ingest::infra::SourceSpec;
+    use ingest::infra::landing::Landed;
+    use ingest::infra::manifest::{ChunkRow, Manifest, Status};
+    use ingest::infra::quality::{Level, QualityLog, Row};
+
+    use super::{g5_chunks, ishares_unparsed};
 
     fn row(source: &str, entity: &str, chunk: &str, status: Status) -> ChunkRow {
         ChunkRow {
@@ -2573,5 +2610,39 @@ mod tests {
             .map(|c| (c.entity.as_str(), c.chunk.as_str()))
             .collect();
         assert_eq!(read, [("IWF", "latest-2026-10-27")]);
+    }
+
+    #[test]
+    fn an_unparsed_body_fails_its_chunk_and_replaces_its_ok_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = Manifest::open(&dir.path().join("manifest.db")).unwrap();
+        let quality = QualityLog::new("ishares", NaiveDate::from_ymd_opt(2026, 10, 14).unwrap());
+        let key = ("ishares", "IWF", "latest-2026-10-14");
+        // What a 200 HTML page leaves behind: the chunk `fetched`, and the fetcher's OK row.
+        manifest.begin_fetch(key).unwrap();
+        let landed = Landed {
+            path: "/raw/page.csv.zst".into(),
+            sha256: "ab".into(),
+            bytes: 2,
+            new: true,
+        };
+        manifest.fetched(key, 200, Utc::now(), &landed).unwrap();
+        let dq = |level, notes: Option<&str>| Row {
+            source: SourceSpec::ISHARES.label,
+            dataset: "etf_holdings".into(),
+            entity: "IWF".into(),
+            chunk: "latest-2026-10-14".into(),
+            level,
+            attempts: 1,
+            notes: notes.map(Into::into),
+        };
+        quality.push(dq(Level::Ok, None));
+
+        let why = "no 'Fund Holdings as of' line (not a holdings file)";
+        ishares_unparsed(&manifest, &quality, key, why).unwrap();
+
+        assert_eq!(manifest.status(key).unwrap(), Some(Status::Failed));
+        // One FAIL row and no OK: the lake rejects two rows with one key (see `QualityLog::replace`).
+        assert_eq!(quality.rows(), [dq(Level::Fail, Some(why))]);
     }
 }
