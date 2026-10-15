@@ -346,7 +346,13 @@ Rows are built per accession of form `10-K`, `10-Q`, `10-K/A`, `10-Q/A`
    for a 10-Q row, the sum of the four most recent discrete quarters ending
    at `period_end` (`FY_prev + YTD_cur - YTD_prevyear`, the same number).
    Requires four consecutive quarters (period ends spaced three months, give
-   or take 20 days); otherwise null. Component values are "known at this
+   or take 20 days). When the winning tag of the filing lacks them (a filer
+   that switched tags, for example at ASC 606), they are read across the
+   field's candidate tags (the table below), each period from the first tag
+   in the table that has a nonzero value for it as known at `filing_date`,
+   and a zero only when no tag has a nonzero value for it; the tags are
+   never added together, and a row whose winning tag already gives a TTM
+   keeps it. Otherwise null. Component values are "known at this
    `filing_date`" (restated values filed before this filing replace the
    original, later restatements do not exist yet). This is the one place
    period arithmetic on `period_end` is allowed (below).

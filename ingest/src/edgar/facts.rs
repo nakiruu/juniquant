@@ -298,8 +298,10 @@ fn quarter(v: &BTreeMap<(NaiveDate, NaiveDate), f64>, e: NaiveDate) -> Option<(f
         })
 }
 
-/// The periods of one field as known at `asof`, each from the first of `tags` that has it. A
-/// filer that switched tags (ASC 606) holds its quarters under both; the tags are never added.
+/// The periods of one field as known at `asof`, each from the first of `tags` that has a nonzero
+/// value for it, else a zero (a stray 0 under a higher tag must not hide another tag's figure:
+/// ALK's FY2017 10-K has `Revenues` 0 next to `SalesRevenueNet` 7,933M). A filer that switched
+/// tags (ASC 606) holds its quarters under both; the tags are never added.
 ///
 /// shortcut: a derived quarter can subtract one tag's cumulative figure from another's (a recast
 /// Q1 of the new tag from the old tag's six months), so it carries that restatement; upgrade by
@@ -315,7 +317,10 @@ fn merged_view(
         .filter_map(|t| facts.get(*t))
         .flat_map(|v| view(v, asof))
     {
-        out.entry(period).or_insert(x);
+        let slot = out.entry(period).or_insert(x);
+        if *slot == 0.0 {
+            *slot = x;
+        }
     }
     out
 }
@@ -937,5 +942,44 @@ mod tests {
             (NEW, "2017-07-01", "2017-09-30", 999.0, "2019-02-20"),
         ]);
         assert_eq!(q1_2018(&facts).ttm.get("revenues"), Some(&460.0));
+    }
+
+    #[test]
+    fn stitched_ttm_skips_a_zero_under_a_higher_tag() {
+        // ALK's shape: the new tag has a stray 0 for the whole of 2017 (its 10-K), the old tag the
+        // real 430. The zero must not hide it: Q4 2017 is 430 - 330, not 0 - 330.
+        let mut facts = y2017(OLD);
+        facts.extend([
+            (NEW, "2018-01-01", "2018-03-31", 130.0, "2018-05-01"),
+            (NEW, "2017-01-01", "2017-12-31", 0.0, "2018-02-20"),
+        ]);
+        assert_eq!(q1_2018(&facts).ttm.get("revenues"), Some(&460.0));
+    }
+
+    #[test]
+    fn stitched_ttm_skips_a_zero_for_a_loss_too() {
+        // Nonzero, not positive: NetIncomeLoss has 0 for 2017, ProfitLoss the loss of 430.
+        let (old, new) = ("ProfitLoss", "NetIncomeLoss");
+        let mut facts: Vec<Rev> = y2017(old)
+            .into_iter()
+            .map(|(tag, start, end, val, filed)| (tag, start, end, -val, filed))
+            .collect();
+        facts.extend([
+            (new, "2018-01-01", "2018-03-31", -130.0, "2018-05-01"),
+            (new, "2017-01-01", "2017-12-31", 0.0, "2018-02-20"),
+        ]);
+        assert_eq!(q1_2018(&facts).ttm.get("net_income"), Some(&-460.0));
+    }
+
+    #[test]
+    fn stitched_ttm_keeps_a_zero_every_tag_reports() {
+        // Q3 2017 is 0 under both tags: it stays a reported quarter of 0, not 330 - 210.
+        let mut facts = y2017(OLD);
+        facts.extend([
+            (NEW, "2018-01-01", "2018-03-31", 130.0, "2018-05-01"),
+            (NEW, "2017-07-01", "2017-09-30", 0.0, "2017-11-01"),
+            (OLD, "2017-07-01", "2017-09-30", 0.0, "2017-11-01"),
+        ]);
+        assert_eq!(q1_2018(&facts).ttm.get("revenues"), Some(&340.0));
     }
 }
