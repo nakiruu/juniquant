@@ -29,20 +29,24 @@ them, the vendor's own numbers. Only a **share change** (a split, a reverse
 split or a stock dividend) changes the shares of the company; a **distribution**
 does not. `share_split(numerator, denominator)` (`features/src/universe.jl`)
 tells them apart. Scale both numbers by 10^k, k = 0..4, until both are whole and
-reduce to lowest terms p/q; with `r = numerator / denominator`, a row is a share
-change when any of these holds:
+reduce to lowest terms p/q; with `r = numerator / denominator`:
 
-1. `max(p, q) <= 20` (the constant `MAX_SPLIT_TERM`);
-2. `min(p, q) = 1`;
-3. `q` divides 100, a whole-percentage ratio (21/20 is a 5% stock dividend,
-   51/50 is 2%, 26/25 is 4%, 103/100 is 3%);
-4. `r` is within 1e-4 relative of an integer `n` or of `1/n`, `1 < n <= 1000`,
-   a rounded repeating decimal (0.16667 is 1-for-6; 959692/319897 is 3-for-1).
+- a non-positive or non-finite number is a distribution;
+- `r < 1` is a share change: a distribution only lowers the parent's price, so
+  the vendor's distribution rows are all above 1, and a ratio below 1 is a
+  reverse split or a consolidation;
+- `r >= 1` is a share change when any of these holds, and a distribution
+  otherwise:
+  - (a) `max(p, q) <= 20` (the constant `MAX_SPLIT_TERM`);
+  - (b) `q = 1`, an N-for-1 split;
+  - (c) `q` divides 100 and `r <= 1.5`, a whole-percentage stock dividend of up
+    to 50% (21/20 is 5%, 51/50 is 2%, 26/25 is 4%, 103/100 is 3%);
+  - (d) `r` is within 1e-4 relative of an integer `n`, `2 <= n <= 1000`, a
+    rounded split ratio (959692/319897 is 3.000003, a 3-for-1).
 
-Anything else is a distribution, and so is a non-positive or non-finite number.
 The rule is provisional: owner decision O4 still rules on the thresholds. The
 borderline rows the owner reviews are the distributions with
-`20 < max(p, q) <= 100` and those within 1e-3 relative of `n` or `1/n`.
+`20 < max(p, q) <= 100` and those within 1e-3 relative of an integer.
 `rho_sh(a, b]` is `rho(a, b]` over share changes only.
 
 **Total-return index `tri[t]`** (the "adjusted series"; split- and

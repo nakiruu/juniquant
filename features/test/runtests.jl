@@ -2,7 +2,7 @@
 # eligibility precedence, the snapshot join, point-in-time truncation and coverage statuses.
 using Features
 using Features: percentile_by_date, MIN_HISTORY, edgar_coverage, unresolved_row, write_unresolved,
-    broad_universe_caveat, split_terms, near_unit_ratio
+    broad_universe_caveat, split_terms, near_integer
 using Dates
 using SHA: sha256
 using Test
@@ -63,14 +63,14 @@ row(u, f, d, prices) = only(r for r in eachindex(u.src) if prices.figi[u.src[r]]
         @test split_terms(-4.0, 1.0) === nothing && split_terms(NaN, 1.0) === nothing
     end
 
-    @testset "near_unit_ratio" begin
-        @test near_unit_ratio(0.16667, 1e-4) && near_unit_ratio(2.99999, 1e-4)  # 1/6 and 3, rounded
-        @test near_unit_ratio(2.0001, 1e-4) && !near_unit_ratio(2.0005, 1e-4)
-        @test near_unit_ratio(2.0019, 1e-3) && !near_unit_ratio(2.0019, 1e-4)
-        @test !near_unit_ratio(1.00001, 1e-4) && !near_unit_ratio(0.99999, 1e-4)  # n = 1 is no split
-        @test near_unit_ratio(1000.0, 1e-4) && !near_unit_ratio(1001.0, 1e-4)     # n stops at 1000
-        @test near_unit_ratio(0.001, 1e-4) && !near_unit_ratio(0.00099, 1e-4)
-        @test !near_unit_ratio(2.376, 1e-3) && !near_unit_ratio(1.841, 1e-3)
+    @testset "near_integer" begin
+        @test near_integer(2.99999, 1e-4)                                  # 3, rounded
+        @test near_integer(2.0001, 1e-4) && !near_integer(2.0005, 1e-4)
+        @test near_integer(2.0019, 1e-3) && !near_integer(2.0019, 1e-4)
+        @test !near_integer(1.00001, 1e-4) && !near_integer(0.99999, 1e-4)  # n = 1 is no split
+        @test near_integer(1000.0, 1e-4) && !near_integer(1001.0, 1e-4)     # n stops at 1000
+        @test !near_integer(0.16667, 1e-4)                                  # below 1 there is no n
+        @test !near_integer(2.376, 1e-3) && !near_integer(1.841, 1e-3)
     end
 
     @testset "share_split" begin
@@ -78,14 +78,22 @@ row(u, f, d, prices) = only(r for r in eachindex(u.src) if prices.figi[u.src[r]]
         @test share_split(1.0, 8.0)            # 1-for-8
         @test share_split(1.0, 6.0)            # 1-for-6
         @test share_split(1.0, 250.0)          # 1-for-250
-        @test share_split(20.0, 19.0)          # arm 1: the cap on the terms
-        @test share_split(21.0, 20.0)          # 5% stock dividend (arm 3: q divides 100)
+        @test share_split(4.0, 33.0)           # below 1 is a share change: WLH 2013-05-16, 1-for-8.25
+        @test share_split(0.888889, 1.0)       # below 1 needs no terms (fractional at k = 4)
+        @test share_split(250.0, 1.0)          # (b) 250-for-1: q is 1
+        @test share_split(20.0, 19.0)          # (a) the cap on the terms
+        @test share_split(21.0, 20.0)          # 5% stock dividend ((c): q divides 100, r <= 1.5)
+        @test share_split(105.0, 100.0)        # 5% written as 105/100
         @test share_split(103.0, 100.0)        # 3% stock dividend
+        @test share_split(29.0, 20.0)          # 45%: still under the 1.5 cap
+        @test !share_split(31.0, 20.0)         # 55%: over the 1.5 cap
+        @test !share_split(239.0, 100.0)       # DD 2025-11-03 like: a whole percentage above 1.5
+        @test !share_split(1.63, 1.0)          # VYX 2023-10-17 like
         @test !share_split(41.0, 40.0)         # 2.5%: q = 40 does not divide 100
         @test share_split(1.5, 1.0)            # 3-for-2 written as 1.5/1
         @test share_split(0.1 + 0.2, 1.0)      # 3/10 through float noise
-        @test share_split(0.16667, 1.0)        # 1-for-6 written rounded (arm 4)
-        @test share_split(2.99999, 1.0)        # 3-for-1 written rounded
+        @test share_split(0.16667, 1.0)        # 1-for-6 written rounded (below 1)
+        @test share_split(2.99999, 1.0)        # 3-for-1 written rounded ((d): near an integer)
         @test !share_split(2376.0, 1000.0)     # EBAY 2015-07-20, PayPal
         @test !share_split(1841.0, 1000.0)     # BAX 2015-07-01, Baxalta
         @test !share_split(1.0563, 1.0)
