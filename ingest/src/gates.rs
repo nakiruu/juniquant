@@ -1245,7 +1245,7 @@ fn split_hint(cx: &JumpContext, sec: u32, d: NaiveDate, r: f64) -> String {
 /// is ignored, a distribution multiplies it on the bar whose window holds its date). `vendor` is
 /// `adj / previous adj`. Not listed: an accepted day, a day whose `adj` equals the previous one
 /// (a frozen vendor series), and a day without a positive close and `adj` on both bars.
-/// Eligibility is the caller's.
+/// Eligibility and rejected bars are the caller's.
 #[must_use]
 pub fn day_mismatches(
     bars: &[Bar],
@@ -1280,9 +1280,10 @@ pub fn day_mismatches(
 /// (WARN, at least 99.5% of 20-bar windows within 0.5% of the vendor's adjusted ratio; one
 /// offender per security). A jump is explained by a split with `ex_date` from the previous
 /// bar to one day after the bar. The reconciliation applies the owner's day reviews
-/// (`JumpContext::reviews`). The last, `day_mismatch` (WARN), lists the eligible days
-/// [`day_mismatches`] finds that no owner review covers, chunk `day_mismatch {date} ours {x}%
-/// vendor {y}%`.
+/// (`JumpContext::reviews`). The last, `day_mismatch` (WARN), lists the days [`day_mismatches`]
+/// finds that no owner review covers, when they lie within 365 days of an eligible row (the reach
+/// of `ten_fold`) and neither bar of the return is rejected (in a span, or failing a per-row
+/// check); chunk `day_mismatch {date} ours {x}% vendor {y}%`.
 #[must_use]
 pub fn price_sanity(
     bars: &[Bar],
@@ -1350,11 +1351,17 @@ pub fn price_sanity(
                 }
             }
         }
+        // The bars the panel drops: those in a rejected span and those that fail a per-row check
+        // (the ranges `g2_rejected` reads).
+        let mut dropped = masked.clone();
         // One-bar total-return factor G (`FEATURES.md` §0); NaN across a bad or rejected close.
         let mut g = vec![f64::NAN; s.len()];
         for (k, b) in s.iter().enumerate() {
             if let Some(why) = bad_row(b) {
                 rows.push((name(b), format!("{} {why}", b.date)));
+                if let Some(x) = dropped.get_mut(k) {
+                    *x = true;
+                }
             }
             let Some(p) = k.checked_sub(1).and_then(|j| s.get(j)) else {
                 continue;
@@ -1373,15 +1380,17 @@ pub fn price_sanity(
                 *x = one_bar_factor(p, b, sp, dv, reviews);
             }
         }
-        let on_eligible_day = |d: NaiveDate| {
-            cx.eligible
-                .as_ref()
-                .is_none_or(|e| e.get(&sec).is_some_and(|v| v.binary_search(&d).is_ok()))
+        // A day's return counts when neither of its two bars is dropped.
+        // shortcut: the return from the bar before a dropped run to the bar after it is not
+        // compared (the panel has no one-bar return there either); compare it if a defect hides
+        // in such a gap.
+        let kept = |date: NaiveDate| {
+            let k = s.partition_point(|b| b.date < date);
+            let out = |j: usize| dropped.get(j).copied().unwrap_or(true);
+            !out(k) && !k.checked_sub(1).is_some_and(out)
         };
-        // shortcut: a return that starts at a rejected bar is listed too (the reconciliation
-        // skips it); no listed day does today. Skip the `masked` bars if one shows.
         for (date, ours, vendor) in day_mismatches(s, sp, dv, reviews) {
-            if on_eligible_day(date) {
+            if near(date) && kept(date) {
                 mismatch.push((
                     names.get(sec as usize).cloned().unwrap_or_default(),
                     format!(
@@ -1513,7 +1522,7 @@ pub fn price_sanity(
         count(
             "day_mismatch",
             false,
-            "eligible days where our one-day return and the vendor's differ by more than 5%, with no owner review",
+            "days within 365 days of an eligible row where our one-day return and the vendor's differ by more than 5%, with no owner review and no rejected bar",
             mismatch,
         ),
     ]
@@ -2640,11 +2649,10 @@ mod tests {
         assert!(got.is_empty(), "{got:?}");
     }
 
-    #[test]
-    fn g2_lists_the_eligible_days_where_the_returns_disagree() {
-        let day = |k: u64| d("2024-01-01") + chrono::Days::new(k);
-        // On day 10 every raw close falls 20% and every vendor's adjusted close rises 5%.
-        let mut bars: Vec<Bar> = (0..5)
+    /// `secs` securities of 20 daily bars from 2024-01-01. On day 10 every raw close falls 20% and
+    /// every vendor's adjusted close rises 5%.
+    fn disagreeing_bars(secs: u32) -> Vec<Bar> {
+        (0..secs)
             .flat_map(|sec| {
                 (0..20).map(move |k| {
                     let (close, adj) = if k < 10 { (10.0, 10.0) } else { (8.0, 10.5) };
@@ -2660,14 +2668,30 @@ mod tests {
                     }
                 })
             })
-            .collect();
-        bars.sort_by_key(|b| (b.sec, b.date));
-        let names: Vec<String> = ["A", "B", "C", "D", "E"].map(String::from).to_vec();
+            .collect()
+    }
+
+    fn offender_names(o: &Outcome) -> Vec<&str> {
+        o.offenders.iter().map(|x| x.0.as_str()).collect()
+    }
+
+    #[test]
+    fn g2_lists_the_days_within_a_year_of_an_eligible_row_where_the_returns_disagree() {
+        let day = |k: u64| d("2024-01-01") + chrono::Days::new(k);
+        let (year, one) = (chrono::Days::new(365), chrono::Days::new(1));
+        let bars = disagreeing_bars(8);
+        let names: Vec<String> = ["A", "B", "C", "D", "E", "F", "G", "H"]
+            .map(String::from)
+            .to_vec();
         let cx = JumpContext {
-            // B is eligible on another day, E on none.
             eligible: Some(HashMap::from([
+                // A is eligible that very day, F 365 days after it and G 365 days before it.
                 (0, vec![day(10)]),
-                (1, vec![day(3)]),
+                (5, vec![day(10) + year]),
+                (6, vec![day(10) - year]),
+                // B's nearest eligible row is 366 days after it, H's 366 days before it. E has none.
+                (1, vec![day(10) + year + one]),
+                (7, vec![day(10) - year - one]),
                 (2, vec![day(10)]),
                 (3, vec![day(10)]),
             ])),
@@ -2694,14 +2718,15 @@ mod tests {
         assert_eq!(mismatch.chunk, "day_mismatch");
         assert_eq!(
             (mismatch.level, mismatch.measured),
-            (Level::Warn, Some(1.0))
+            (Level::Warn, Some(3.0))
         );
+        assert_eq!(offender_names(&mismatch), ["A", "F", "G"]);
         assert_eq!(
-            mismatch.offenders,
-            vec![(
+            mismatch.offenders.first(),
+            Some(&(
                 "A".to_owned(),
                 format!("{} ours -20.0% vendor +5.0%", day(10))
-            )]
+            ))
         );
         // Without a universe every day is in scope; the reviews still apply.
         let all = JumpContext {
@@ -2709,8 +2734,34 @@ mod tests {
             ..JumpContext::default()
         };
         let [.., mismatch] = price_sanity(&bars, &names, &Events::new(), &Events::new(), &all);
-        let who: Vec<&str> = mismatch.offenders.iter().map(|o| o.0.as_str()).collect();
-        assert_eq!(who, ["A", "B", "E"]);
+        assert_eq!(offender_names(&mismatch), ["A", "B", "E", "F", "G", "H"]);
+    }
+
+    #[test]
+    fn g2_skips_a_return_that_starts_or_ends_at_a_rejected_bar() {
+        let day = |k: u64| d("2024-01-01") + chrono::Days::new(k);
+        let mut bars = disagreeing_bars(7);
+        // The high is below the low: the bar fails the per-row check.
+        let mut fail = |sec: u32, k: u64| {
+            if let Some(b) = bars.iter_mut().find(|b| b.sec == sec && b.date == day(k)) {
+                b.high = b.low - 1.0;
+            }
+        };
+        fail(1, 10);
+        fail(2, 9);
+        fail(3, 11);
+        let names: Vec<String> = ["A", "B", "C", "D", "E", "F", "G"]
+            .map(String::from)
+            .to_vec();
+        let cx = JumpContext {
+            // E's previous bar and F's own bar are in a rejected span (an owner exclusion).
+            excluded: HashMap::from([(4, vec![(day(8), day(9))]), (5, vec![(day(10), day(10))])]),
+            ..JumpContext::default()
+        };
+        let [.., mismatch] = price_sanity(&bars, &names, &Events::new(), &Events::new(), &cx);
+        // A and G are clean. B fails on the day, C on the day before, E and F sit in a span. D fails
+        // on the day after, which is not part of the day's return.
+        assert_eq!(offender_names(&mismatch), ["A", "D", "G"]);
     }
 
     #[test]
