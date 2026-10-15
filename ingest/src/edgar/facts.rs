@@ -9,7 +9,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
 
 /// Bumped when the parser's output changes.
-pub const PARSE_VERSION: &str = "2";
+pub const PARSE_VERSION: &str = "3";
 
 /// One filing from `submissions`.
 #[derive(Debug, Clone, PartialEq)]
@@ -298,10 +298,36 @@ fn quarter(v: &BTreeMap<(NaiveDate, NaiveDate), f64>, e: NaiveDate) -> Option<(f
         })
 }
 
-/// Sum of the four consecutive discrete quarters ending at `pe` (ends three months apart, give
-/// or take 20 days), from the values known at `asof`.
+/// The periods of one field as known at `asof`, each from the first of `tags` that has it. A
+/// filer that switched tags (ASC 606) holds its quarters under both; the tags are never added.
+///
+/// shortcut: a derived quarter can subtract one tag's cumulative figure from another's (a recast
+/// Q1 of the new tag from the old tag's six months), so it carries that restatement; upgrade by
+/// reading a cumulative chain from one tag if the accuracy of stitched rows matters.
+fn merged_view(
+    facts: &Facts,
+    tags: &[&str],
+    asof: NaiveDate,
+) -> BTreeMap<(NaiveDate, NaiveDate), f64> {
+    let mut out = BTreeMap::new();
+    for (period, x) in tags
+        .iter()
+        .filter_map(|t| facts.get(*t))
+        .flat_map(|v| view(v, asof))
+    {
+        out.entry(period).or_insert(x);
+    }
+    out
+}
+
+/// [`ttm_of`] one tag's values as known at `asof`.
 fn ttm(facts: &[Fact], pe: NaiveDate, asof: NaiveDate) -> Option<f64> {
-    let v = view(facts, asof);
+    ttm_of(&view(facts, asof), pe)
+}
+
+/// Sum of the four consecutive discrete quarters ending at `pe` (ends three months apart, give
+/// or take 20 days), from the values in `v`.
+fn ttm_of(v: &BTreeMap<(NaiveDate, NaiveDate), f64>, pe: NaiveDate) -> Option<f64> {
     let mut ends: Vec<NaiveDate> = v.keys().map(|(_, e)| *e).collect();
     ends.dedup();
     let (mut e, mut sum) = (pe, 0.0);
@@ -312,7 +338,7 @@ fn ttm(facts: &[Fact], pe: NaiveDate, asof: NaiveDate) -> Option<f64> {
                 .filter(|x| (71..=111).contains(&days(e, **x)))
                 .min_by_key(|x| (days(e, **x) - 91).abs())?;
         }
-        sum += quarter(&v, e)?.0;
+        sum += quarter(v, e)?.0;
     }
     Some(sum)
 }
@@ -429,6 +455,9 @@ pub fn rows(filings: &[Filing], facts: &Facts, today: NaiveDate) -> (Vec<Row>, D
         };
         for (field, tags) in FLOWS {
             if let Some((t, (x, d, tt))) = tags.iter().find_map(|t| flow(t).map(|v| (*t, v))) {
+                // The winning tag alone may lack four quarters (a tag switch): then take them from
+                // the field's tags, one tag per period.
+                let tt = tt.or_else(|| ttm_of(&merged_view(facts, tags, f.filing_date), pe));
                 r.values.insert(field, x);
                 r.tag_used.insert(field, t.to_owned());
                 if let Some(tt) = tt {
@@ -807,5 +836,106 @@ mod tests {
         fs[0].accession = "untagged".into();
         let (_, dropped) = super::rows(&fs, &facts, d("2026-01-01"));
         assert_eq!(dropped.no_facts, 1);
+    }
+
+    const OLD: &str = "SalesRevenueNet";
+    const NEW: &str = "RevenueFromContractWithCustomerExcludingAssessedTax";
+
+    /// A flow fact `(tag, start, end, val, filed)`, in the accession named after `filed`.
+    type Rev = (&'static str, &'static str, &'static str, f64, &'static str);
+
+    /// 2017 under `tag` as that year's filings report it, cumulatively: Q1 100, six months 210,
+    /// nine months 330, the year 430 (the quarters are 100, 110, 120, 100).
+    fn y2017(tag: &'static str) -> Vec<Rev> {
+        vec![
+            (tag, "2017-01-01", "2017-03-31", 100.0, "2017-05-01"),
+            (tag, "2017-01-01", "2017-06-30", 210.0, "2017-08-01"),
+            (tag, "2017-01-01", "2017-09-30", 330.0, "2017-11-01"),
+            (tag, "2017-01-01", "2017-12-31", 430.0, "2018-02-20"),
+        ]
+    }
+
+    /// The row of the Q1 2018 10-Q, filed 2018-05-01, of a filer with these facts.
+    fn q1_2018(facts: &[Rev]) -> Row {
+        let subs = json!({
+            "accessionNumber": ["a-2018-05-01"],
+            "filingDate": ["2018-05-01"],
+            "reportDate": ["2018-03-31"],
+            "acceptanceDateTime": [""],
+            "form": ["10-Q"],
+        });
+        let mut by_tag: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+        for (tag, start, end, val, filed) in facts {
+            by_tag.entry(*tag).or_default().push(json!({
+                "start": start, "end": end, "val": val, "accn": format!("a-{filed}"), "filed": filed,
+            }));
+        }
+        let us_gaap: BTreeMap<&str, Value> = by_tag
+            .into_iter()
+            .map(|(tag, list)| (tag, json!({"units": {"USD": list}})))
+            .collect();
+        let body = json!({"facts": {"us-gaap": us_gaap}});
+        let (rows, _) = rows(&filings(&subs), &parse_facts(&body), d("2026-01-01"));
+        assert_eq!(rows.len(), 1);
+        rows.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn stitched_ttm_bridges_the_asc606_switch() {
+        let mut facts = y2017(OLD);
+        facts.push((NEW, "2018-01-01", "2018-03-31", 130.0, "2018-05-01"));
+        let r = q1_2018(&facts);
+        assert_eq!(r.tag_used["revenues"], NEW);
+        assert_eq!(r.values["revenues"], 130.0);
+        // Q1 2018 + Q4 2017 (430 - 330) + Q3 (330 - 210) + Q2 (210 - 100), the last three from
+        // the old tag: the new tag alone has one quarter.
+        assert_eq!(r.ttm.get("revenues"), Some(&460.0));
+    }
+
+    #[test]
+    fn stitched_ttm_takes_one_tag_per_period() {
+        let mut facts = y2017(OLD);
+        facts.extend([
+            (NEW, "2018-01-01", "2018-03-31", 130.0, "2018-05-01"),
+            (NEW, "2017-07-01", "2017-09-30", 125.0, "2017-11-01"),
+        ]);
+        // The new tag reports Q3 2017 as a quarter of its own: 125, not 330 - 210.
+        assert_eq!(q1_2018(&facts).ttm.get("revenues"), Some(&465.0));
+        // Both tags report Q1 2018: the first in the list wins (130, not 128), and the two are
+        // never added.
+        facts.push((OLD, "2018-01-01", "2018-03-31", 128.0, "2018-05-01"));
+        assert_eq!(q1_2018(&facts).ttm.get("revenues"), Some(&465.0));
+    }
+
+    #[test]
+    fn ttm_unchanged_when_the_winning_tag_has_one() {
+        // The new tag has all of 2017 itself and wins; the old tag holds a Q3 2017 quarter of
+        // 125, which a stitched view would prefer to the new tag's 330 - 210.
+        let mut facts = y2017(NEW);
+        facts.extend([
+            (NEW, "2018-01-01", "2018-03-31", 130.0, "2018-05-01"),
+            (OLD, "2017-07-01", "2017-09-30", 125.0, "2017-11-01"),
+        ]);
+        assert_eq!(q1_2018(&facts).ttm.get("revenues"), Some(&460.0));
+    }
+
+    #[test]
+    fn stitched_ttm_covers_net_income_too() {
+        // NetIncomeLoss outranks ProfitLoss.
+        let (old, new) = ("ProfitLoss", "NetIncomeLoss");
+        let mut facts = y2017(old);
+        facts.push((new, "2018-01-01", "2018-03-31", 130.0, "2018-05-01"));
+        assert_eq!(q1_2018(&facts).ttm.get("net_income"), Some(&460.0));
+    }
+
+    #[test]
+    fn stitched_ttm_ignores_figures_filed_after_the_10q() {
+        let mut facts = y2017(OLD);
+        facts.extend([
+            (NEW, "2018-01-01", "2018-03-31", 130.0, "2018-05-01"),
+            // Q3 2017 restated in the 2018 10-K, filed after this 10-Q.
+            (NEW, "2017-07-01", "2017-09-30", 999.0, "2019-02-20"),
+        ]);
+        assert_eq!(q1_2018(&facts).ttm.get("revenues"), Some(&460.0));
     }
 }
