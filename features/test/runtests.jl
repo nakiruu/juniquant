@@ -2,7 +2,7 @@
 # eligibility precedence, the snapshot join, point-in-time truncation and coverage statuses.
 using Features
 using Features: percentile_by_date, MIN_HISTORY, edgar_coverage, unresolved_row, write_unresolved,
-    broad_universe_caveat
+    broad_universe_caveat, split_terms
 using Dates
 using SHA: sha256
 using Test
@@ -31,7 +31,7 @@ function inputs(n = length(T))
     fund = (figi = ["A", "B"], filing_date = [T[50], T[50]],
             shares_outstanding = Union{Missing,Float64}[1.0e9, 5.0],
             shares_asof_date = Union{Missing,Date}[T[45], missing])
-    splits = (figi = ["A"], ex_date = [T[60]], ratio = [2.0])
+    splits = (figi = ["A"], ex_date = [T[60]], numerator = [2.0], denominator = [1.0], ratio = [2.0])
     return prices, master, fund, splits
 end
 
@@ -52,6 +52,31 @@ row(u, f, d, prices) = only(r for r in eachindex(u.src) if prices.figi[u.src[r]]
         d = fill(Date(2024), 4)
         @test percentile_by_date(d, Union{Missing,Float64}[1, 2, 2, 3]) == [0, 0.5, 0.5, 1]
         @test percentile_by_date([Date(2024)], Union{Missing,Float64}[5.0]) == [1.0]
+    end
+
+    @testset "split_terms" begin
+        @test split_terms(2376.0, 1000.0) == (297, 125)  # lowest terms
+        @test split_terms(1.5, 1.0) == (3, 2)             # scaled by 10 first
+        @test split_terms(1.0563, 1.0) == (10563, 10000)  # scaled by 10^4
+        @test split_terms(1.0, 250.0) == (1, 250)
+        @test split_terms(1.00001, 1.0) === nothing        # fractional at k = 4
+        @test split_terms(-4.0, 1.0) === nothing && split_terms(NaN, 1.0) === nothing
+    end
+
+    @testset "share_split" begin
+        @test share_split(4.0, 1.0)            # 4-for-1
+        @test share_split(1.0, 8.0)            # 1-for-8
+        @test share_split(1.0, 250.0)          # 1-for-250
+        @test share_split(20.0, 19.0)          # the cap itself
+        @test !share_split(21.0, 20.0)         # 5% stock dividend: 21 is over the cap of 20, a borderline row (O4)
+        @test share_split(1.5, 1.0)            # 3-for-2 written as 1.5/1
+        @test share_split(0.1 + 0.2, 1.0)      # 3/10 through float noise
+        @test !share_split(2376.0, 1000.0)     # EBAY 2015-07-20, PayPal
+        @test !share_split(1841.0, 1000.0)     # BAX 2015-07-01, Baxalta
+        @test !share_split(1.0563, 1.0)
+        @test !share_split(1.00001, 1.0)       # still fractional at k = 4
+        @test !share_split(0.0, 1.0) && !share_split(-4.0, 1.0) && !share_split(4.0, 0.0)
+        @test !share_split(NaN, 1.0) && !share_split(4.0, Inf)
     end
 
     prices, master, fund, splits = inputs()
@@ -81,6 +106,19 @@ row(u, f, d, prices) = only(r for r in eachindex(u.src) if prices.figi[u.src[r]]
             @test isequal((v.history_days[r], v.median_dollar_vol_60d[r], v.market_cap[r], v.mcap_pct[r]),
                           (u.history_days[s], u.median_dollar_vol_60d[s], u.market_cap[s], u.mcap_pct[s]))
         end
+    end
+
+    @testset "market cap ignores a distribution row" begin
+        # 1,000 shares filed on day 1; EBAY's PayPal spin-off, recorded as 2376/1000, on day 3.
+        p = (figi = fill("E", 3), ticker = fill("EEE", 3), date = T[1:3], close = [66.29, 66.29, 28.57],
+             volume = Union{Missing,Int}[1_000_000 for _ in 1:3])
+        m = (figi = ["E"], ticker = ["EEE"], cik = S["0000000005"], sic = S["7372"])
+        f = (figi = ["E"], filing_date = [T[1]], shares_outstanding = Union{Missing,Float64}[1000.0],
+             shares_asof_date = Union{Missing,Date}[missing])
+        s = (figi = ["E"], ex_date = [T[3]], numerator = [2376.0], denominator = [1000.0], ratio = [2.376])
+        v = universe_rows(p, m, f, s, T)
+        @test v.market_cap[row(v, "E", T[2], p)] == 66.29 * 1000
+        @test v.market_cap[row(v, "E", T[3], p)] == 28.57 * 1000  # the count is not 2.376 times larger
     end
 
     holdings = (etf = ["IWF", "IWP", "IWP", "IWP", "IWP"], figi = S["A", "A", "C", "E", missing],

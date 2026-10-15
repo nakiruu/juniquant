@@ -20,8 +20,8 @@ using TOML
 using LakeIO
 using NYSECalendar
 
-export universe_rows, universe_columns, coverage_table, member_days, sic_sector, load_sic_ranges,
-    g2_rejected, build_universe, gate_verdict, g4, preflight
+export universe_rows, universe_columns, share_split, coverage_table, member_days, sic_sector,
+    load_sic_ranges, g2_rejected, build_universe, gate_verdict, g4, preflight
 
 include("universe.jl")
 include("coverage.jl")

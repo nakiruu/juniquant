@@ -28,7 +28,7 @@ function build_universe(; config::AbstractString = ENV["QUANT_CONFIG"])
         "available_date", "weight", "sector"])
     fund = read_dataset("fundamentals"; columns = ["figi", "filing_date", "shares_outstanding",
         "shares_asof_date"])
-    splits = read_dataset("splits"; columns = ["figi", "ex_date", "ratio"])
+    splits = read_dataset("splits"; columns = ["figi", "ex_date", "numerator", "denominator", "ratio"])
     delistings = read_dataset("delistings"; columns = ["figi", "delist_class",
         "est_last_trading_date", "bankruptcy_filing_date", "form25_filing_date"])
     events = read_dataset("filing_events"; columns = ["figi", "form_type", "filing_date",

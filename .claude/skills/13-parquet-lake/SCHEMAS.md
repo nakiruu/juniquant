@@ -860,7 +860,7 @@ Primary key: `(date, minute_et, ticker)`. A minute with no row means the recorde
 
 Rows: ~5K (estimate). Writer: Rust (ingest). Update: daily. Partitioned: no.
 
-Split events from the price vendor's `events=split` (`01-data-ingestion/SOURCES.md`). Used to compute split-adjusted prices and to align the share count in `fundamentals` to a date (`02-panel-construction/FEATURES.md` §0).
+Split events from the price vendor's `events=split` (`01-data-ingestion/SOURCES.md`). Used to compute split-adjusted prices and to align the share count in `fundamentals` to a date (`02-panel-construction/FEATURES.md` §0). The vendor records most spin-offs as fractional split rows too (EBAY 2015-07-20 is 2376/1000): every row adjusts prices, but only a share change scales the share count. `share_split(numerator, denominator)` tells them apart (lowest terms p/q with `max(p, q) <= 20` or `min(p, q) = 1`; FEATURES.md §0).
 
 | Column | Type | Nullable | Notes |
 |---|---|---|---|

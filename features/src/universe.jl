@@ -10,6 +10,9 @@ const MIN_MCAP_COVERAGE = 0.60
 const MAX_SHARES_AGE = 455
 # A 60-day median dollar volume above this share of the cap means the share count is wrong.
 const MAX_TURNOVER = 0.5
+# A split row is a share change (a split, a reverse split, a stock dividend) when its ratio in lowest
+# terms p/q has max(p, q) at most this, or min(p, q) = 1; any other row is a distribution (O4).
+const MAX_SPLIT_TERM = 20
 # D12 scope: a foreign private issuer files these annual reports; the reference ETFs are `ETP`.
 const FOREIGN_FORMS = Set(["20-F", "40-F"])
 const OUT_OF_SCOPE_TYPES = Set(["ETP"])
@@ -57,6 +60,54 @@ end
 
 valid_bar(c, v) = c !== missing && v !== missing && isfinite(c) && c > 0 && v >= 0
 
+# A whole number to within float noise; false for NaN, Inf, zero and negatives.
+whole(x::Float64) = 0 < x < 2.0^53 && abs(x - round(x)) <= 1e-9 * x
+
+"""
+    split_terms(numerator, denominator) -> Union{Nothing,Tuple{Int,Int}}
+
+The ratio of a `splits` row in lowest terms `(p, q)`: both numbers are scaled by 10^k, k = 0..4,
+until both are whole (to a relative 1e-9), then divided by their gcd. `nothing` for a pair still
+fractional at k = 4 and for a non-positive or non-finite number.
+
+# Example
+```julia
+split_terms(2376.0, 1000.0) == (297, 125)
+```
+"""
+function split_terms(numerator::Float64, denominator::Float64)
+    for k in 0:4
+        a, b = numerator * 10.0^k, denominator * 10.0^k
+        (whole(a) && whole(b)) || continue
+        g = gcd(round(Int, a), round(Int, b))
+        return (round(Int, a) ÷ g, round(Int, b) ÷ g)
+    end
+    return nothing
+end
+
+"""
+    share_split(numerator, denominator) -> Bool
+
+Whether a `splits` row changes the share count (a split, a reverse split or a stock dividend)
+rather than distributing another security's shares, which the vendor also records as a
+fractional split (a spin-off: EBAY 2015-07-20 is 2376/1000). It is a share change when the
+[`split_terms`] `(p, q)` have `max(p, q)` at most [`MAX_SPLIT_TERM`] or `min(p, q) == 1`. A pair
+with no terms (still fractional at k = 4, or a non-positive or non-finite number) is a
+distribution: it cannot be a share change. Only a share change scales the share count
+([`universe_rows`]); every split row still adjusts prices (`FEATURES.md` §0).
+
+# Example
+```julia
+share_split(4.0, 1.0)        # true: a 4-for-1 split
+share_split(1.5, 1.0)        # true: 3-for-2
+share_split(2376.0, 1000.0)  # false: EBAY's PayPal spin-off
+```
+"""
+function share_split(numerator::Float64, denominator::Float64)::Bool
+    pq = split_terms(numerator, denominator)
+    return pq !== nothing && (maximum(pq) <= MAX_SPLIT_TERM || minimum(pq) == 1)
+end
+
 """
     universe_rows(prices, master, fund, splits, tdays; rejected, annual) -> NamedTuple
 
@@ -65,9 +116,12 @@ The per-row metrics of `universe`, for the `prices` rows whose FIGI is in `maste
 `median_dollar_vol_60d`, `market_cap`, `mcap_pct`. Inputs are Tables.jl column tables:
 `prices` (`figi, date, close, volume`), `master` (`figi, cik`, optionally `security_type`),
 `fund` (`figi, filing_date, shares_outstanding, shares_asof_date`), `splits` (`figi, ex_date,
-ratio`), `annual` (`figi, filing_date, form_type`: the annual reports of `filing_events`);
-`tdays` is the sorted trading calendar covering the price dates. Point in time: row `t`
-reads bars, filings and splits dated `<= t` only.
+numerator, denominator, ratio`), `annual` (`figi, filing_date, form_type`: the annual reports
+of `filing_events`); `tdays` is the sorted trading calendar covering the price dates. Point in
+time: row `t` reads bars, filings and splits dated `<= t` only.
+
+The share count is carried to `t` through the [`share_split`] rows dated after its cover date;
+a distribution row (a spin-off the vendor records as a fractional split) leaves it unchanged.
 
 A valid bar has a positive close and a volume and lies outside the ranges G2 `rejected`
 ([`g2_rejected`]). Out of scope (D12): an ETF (`security_type` `ETP`: the reference codes),
@@ -160,7 +214,9 @@ function universe_rows(prices, master, fund, splits, tdays::AbstractVector{Date}
                 k += 1
             end
             if ok && shares !== missing && has_cik[f] && Dates.value(d - cover) <= MAX_SHARES_AGE
-                rho = prod((splits.ratio[j] for j in sp if cover < splits.ex_date[j] <= d); init = 1.0)
+                rho = prod((splits.ratio[j] for j in sp
+                            if cover < splits.ex_date[j] <= d &&
+                               share_split(splits.numerator[j], splits.denominator[j])); init = 1.0)
                 m = c * shares * rho
                 (mdv[r] === missing || mdv[r] <= MAX_TURNOVER * m) && (mcap[r] = m)
             end

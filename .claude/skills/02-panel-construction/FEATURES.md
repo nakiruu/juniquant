@@ -22,6 +22,20 @@ shares per old share; 4 for a 4-for-1, 0.125 for a 1-for-8 reverse split) and
 `ex_date`. `rho(a, b]` = the product of `ratio` over splits with
 `a < ex_date <= b` (1 if none).
 
+**Share changes and distributions.** The vendor also records most spin-offs as
+fractional split rows (EBAY 2015-07-20 is 2376/1000, BAX 2015-07-01 is
+1841/1000). Every `splits` row adjusts the price: `tri` below uses all of
+them, the vendor's own numbers. Only a **share change** (a split, a reverse
+split or a stock dividend) changes the shares of the company; a **distribution**
+does not. `share_split(numerator, denominator)` (`features/src/universe.jl`)
+tells them apart: scale both numbers by 10^k, k = 0..4, until both are whole,
+reduce to lowest terms p/q, and call the row a share change when
+`max(p, q) <= 20` or `min(p, q) = 1` (the cap is the constant `MAX_SPLIT_TERM`,
+owner decision O4). A pair still fractional at k = 4 is a distribution, and so
+is a non-positive or non-finite number. Rows with `20 < max(p, q) <= 100` are
+the borderline ones the owner reviews. `rho_sh(a, b]` is `rho(a, b]` over share
+changes only.
+
 **Total-return index `tri[t]`** (the "adjusted series"; split- and
 dividend-adjusted, forward-chained so that it uses only events up to `t`):
 
@@ -51,11 +65,11 @@ feature uses them. Never compare adjusted levels across tickers.
 `fundamentals` row with `filing_date <= t` and non-null `shares_outstanding`,
 with cover date `s` = `shares_asof_date` (or `filing_date` if null):
 
-    n[t] = shares_outstanding * rho(s, t]
+    n[t] = shares_outstanding * rho_sh(s, t]
 
-so the share count is carried through any split between the cover date and
-`t` (only splits with `ex_date <= t`). Not adjusted for buybacks or issuance
-until the next filing.
+so the share count is carried through any share change between the cover date
+and `t` (only rows with `ex_date <= t`); a distribution row leaves it
+unchanged. Not adjusted for buybacks or issuance until the next filing.
 
 **Market cap and dollar volume.**
 
@@ -63,9 +77,11 @@ until the next filing.
     dollar_vol[t]  = c[t] * v[t]                      # as traded
 
 The identity `c[t] * n[t] = (vendor split-adjusted close[t]) * (reported
-shares) * F(s)` holds, so using raw prices with split-aligned shares is
-exactly equal to the vendor-adjusted calculation without using any split
-after `t` (checked in the tests).
+shares) * F(s)` holds when `F` counts share changes only, so using raw prices
+with split-aligned shares is exactly equal to the vendor-adjusted calculation
+without using any split after `t` (checked in the tests). A distribution is in
+the vendor's adjusted close but not in `n[t]`: the as-traded market cap is the
+one that was true that day.
 
 **Volume.** Stored volume is as traded, so `v[t] / n[t]` compares shares
 traded with shares outstanding on the same share basis. No volume adjustment
