@@ -449,6 +449,10 @@ fn load_figis(lake: &lake::Lake) -> Result<std::collections::BTreeMap<String, St
 }
 
 /// W8: land today's IWF and IWP holdings files, stage them, compact `etf_holdings`.
+///
+/// Both funds are tried. A fund that is not fetched or does not parse (a 200 HTML page) is
+/// reported at the end as an error, after the other fund is compacted; a good file closes that
+/// fund's earlier failed days (`Manifest::supersede_failed`).
 fn ishares_snapshot() -> Result<(), String> {
     use ingest::ishares;
     let Setup {
@@ -488,6 +492,8 @@ fn ishares_snapshot() -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     let chunk = format!("latest-{today}");
+    // Both funds are tried; the run fails at the end if either is missing.
+    let mut failed: Vec<String> = Vec::new();
     for (etf, id, slug) in ishares::FUNDS {
         let url = ishares::url(*id, slug);
         let r = ingest::infra::fetch::Request {
@@ -502,12 +508,23 @@ fn ishares_snapshot() -> Result<(), String> {
         rt.block_on(fetcher.fetch(&r)).map_err(|e| e.to_string())?;
         let key = ("ishares", *etf, chunk.as_str());
         let Some((path, sha, at)) = manifest.landed(key).map_err(|e| e.to_string())? else {
-            println!("ishares: {etf}: not fetched (see data_quality)");
+            failed.push(format!("{etf}: not fetched (see data_quality)"));
             continue;
         };
         let body =
             ingest::infra::landing::read(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
-        let snap = ishares::parse(&body).map_err(|e| format!("{etf}: {e}"))?;
+        let snap = match ishares::parse(&body) {
+            Ok(snap) => snap,
+            Err(why) => {
+                // A 200 that is no holdings file (an HTML page): the chunk goes back to `failed`,
+                // so a re-run fetches it again and G5 never reads the body.
+                manifest
+                    .failed(key, Some(200), &why)
+                    .map_err(|e| e.to_string())?;
+                failed.push(format!("{etf}: {why}"));
+                continue;
+            }
+        };
         let available_date = cal
             .next_trading_day(snap.snapshot_date)
             .map_err(|e| e.to_string())?;
@@ -529,6 +546,11 @@ fn ishares_snapshot() -> Result<(), String> {
             &batch,
         )
         .map_err(|e| e.to_string())?;
+        // Today's good file closes the earlier days that failed: they are never retried, and G1
+        // would fail on them from now on.
+        manifest
+            .supersede_failed("ishares", etf, &chunk)
+            .map_err(|e| e.to_string())?;
         println!(
             "ishares: {etf} as of {} (usable {available_date}): {} holdings, {unresolved} without FIGI, dropped {:?}",
             snap.snapshot_date,
@@ -542,7 +564,11 @@ fn ishares_snapshot() -> Result<(), String> {
     manifest.compacted("ishares").map_err(|e| e.to_string())?;
     quality.write(&lake).map_err(|e| e.to_string())?;
     println!("ishares: compaction {c:?}");
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("ishares: not snapshotted: {}", failed.join("; ")))
+    }
 }
 
 /// The SEC fetcher: `User-Agent` with the contact email (`SOURCES.md` SEC EDGAR).
@@ -1697,6 +1723,18 @@ fn gate_g1(s: &Setup) -> Result<Vec<ingest::gates::Outcome>, String> {
     ])
 }
 
+/// The chunks G5 re-parses: iShares bodies whose rows are in `etf_holdings` (`compacted`). A
+/// failed chunk keeps its landed body (an HTML page), and a superseded one is `gone`; neither
+/// is in the lake, and one such file must not fail the gate for good.
+fn g5_chunks(
+    chunks: &[ingest::infra::manifest::ChunkRow],
+) -> impl Iterator<Item = &ingest::infra::manifest::ChunkRow> {
+    use ingest::infra::manifest::Status;
+    chunks
+        .iter()
+        .filter(|c| c.source == "ishares" && c.status == Status::Compacted)
+}
+
 /// G5 on the archived snapshots: their `etf_holdings` rows, the tickers of the landed files
 /// that do not normalize, the member rows of `universe` from the first usable snapshot.
 fn gate_g5(
@@ -1746,8 +1784,9 @@ fn gate_g5(
             x.unresolved_weight += weight;
         }
     }
-    for c in s.manifest.chunks().map_err(|e| e.to_string())? {
-        let Some(path) = c.raw_path.as_deref().filter(|_| c.source == "ishares") else {
+    let chunks = s.manifest.chunks().map_err(|e| e.to_string())?;
+    for c in g5_chunks(&chunks) {
+        let Some(path) = c.raw_path.as_deref() else {
             continue;
         };
         let body = landing::read(std::path::Path::new(path)).map_err(|e| e.to_string())?;
@@ -2498,5 +2537,41 @@ fn edgar_daily() -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("{} filers failed: {failed:?}", failed.len()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ingest::infra::manifest::{ChunkRow, Status};
+
+    use super::g5_chunks;
+
+    fn row(source: &str, entity: &str, chunk: &str, status: Status) -> ChunkRow {
+        ChunkRow {
+            source: source.into(),
+            entity: entity.into(),
+            chunk: chunk.into(),
+            status,
+            sha256: Some("ab".into()),
+            raw_path: Some(format!("/raw/{source}/{entity}/{chunk}.csv.zst")),
+            stage_path: None,
+            stage_sha256: None,
+        }
+    }
+
+    #[test]
+    fn g5_reads_only_compacted_chunks() {
+        // A failed or superseded chunk keeps its landed body (an HTML page); G5 must not read it.
+        let rows = [
+            row("ishares", "IWF", "latest-2026-10-27", Status::Compacted),
+            row("ishares", "IWF", "latest-2026-10-28", Status::Failed),
+            row("ishares", "IWP", "latest-2026-10-28", Status::Fetched),
+            row("ishares", "IWP", "latest-2026-10-29", Status::Gone),
+            row("eodhd", "AAPL.US", "eod-full", Status::Compacted),
+        ];
+        let read: Vec<_> = g5_chunks(&rows)
+            .map(|c| (c.entity.as_str(), c.chunk.as_str()))
+            .collect();
+        assert_eq!(read, [("IWF", "latest-2026-10-27")]);
     }
 }

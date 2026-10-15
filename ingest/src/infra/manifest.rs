@@ -520,6 +520,29 @@ impl Manifest {
         )?;
         Ok(n > 0)
     }
+
+    /// A later chunk of `source` and `entity` heals the earlier ones that failed: each `failed`
+    /// chunk whose id sorts before `newer` is `gone` with reason `superseded by <newer>`, which
+    /// G1 accepts (a `latest-<day>` chunk is never retried once the next day has its own id).
+    /// `newer` itself, later chunks and other entities are untouched. Returns how many rows
+    /// changed.
+    ///
+    /// # Errors
+    ///
+    /// SQLite errors.
+    pub fn supersede_failed(
+        &self,
+        source: &str,
+        entity: &str,
+        newer: &str,
+    ) -> Result<usize, rusqlite::Error> {
+        let reason = format!("superseded by {newer}");
+        self.db().execute(
+            "UPDATE chunks SET status='gone', reason=?4, updated_at=?5
+             WHERE source=?1 AND entity=?2 AND chunk<?3 AND status='failed'",
+            params![source, entity, newer, reason, now()],
+        )
+    }
 }
 
 #[cfg(test)]
@@ -593,5 +616,64 @@ mod tests {
         assert_eq!(rows[1].sha256.as_deref(), Some("cd"));
         m.record_partition("prices", "eodhd/*", "h", "h").unwrap();
         assert_eq!(m.partitions().unwrap()[0].2, "h");
+    }
+
+    #[test]
+    fn supersede_failed_clears_older_failed_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let m = Manifest::open(&dir.path().join("manifest.db")).unwrap();
+        let fail = |entity: &str, chunk: &str| {
+            let k = ("ishares", entity, chunk);
+            m.begin_fetch(k).unwrap();
+            m.failed(k, Some(200), "no 'Fund Holdings as of' line")
+                .unwrap();
+        };
+        fail("IWF", "latest-2026-10-27");
+        fail("IWF", "latest-2026-10-28");
+        fail("IWP", "latest-2026-10-28");
+        fail("IWF", "latest-2026-10-30");
+        let good = ("ishares", "IWF", "latest-2026-10-29");
+        m.begin_fetch(good).unwrap();
+        let landed = Landed {
+            path: "/z".into(),
+            sha256: "ef".into(),
+            bytes: 2,
+            new: true,
+        };
+        m.fetched(good, 200, Utc::now(), &landed).unwrap();
+        m.parsed(good, "1", Path::new("/stage"), "gh").unwrap();
+        m.compacted("ishares").unwrap();
+
+        let status = |entity: &str, chunk: &str| m.status(("ishares", entity, chunk)).unwrap();
+        assert_eq!(
+            m.supersede_failed("ishares", "IWF", "latest-2026-10-29")
+                .unwrap(),
+            2
+        );
+        assert_eq!(status("IWF", "latest-2026-10-27"), Some(Status::Gone));
+        assert_eq!(status("IWF", "latest-2026-10-28"), Some(Status::Gone));
+        assert_eq!(status("IWF", "latest-2026-10-29"), Some(Status::Compacted));
+        assert_eq!(status("IWP", "latest-2026-10-28"), Some(Status::Failed));
+        assert_eq!(
+            status("IWF", "latest-2026-10-30"),
+            Some(Status::Failed),
+            "a failed chunk after `newer` stays"
+        );
+        let reason: String = m
+            .db()
+            .query_row(
+                "SELECT reason FROM chunks WHERE entity='IWF' AND chunk='latest-2026-10-27'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(reason, "superseded by latest-2026-10-29");
+        // `newer` itself is not "before" `newer`, and a second call finds nothing more.
+        assert_eq!(
+            m.supersede_failed("ishares", "IWF", "latest-2026-10-30")
+                .unwrap(),
+            0
+        );
+        assert_eq!(status("IWF", "latest-2026-10-30"), Some(Status::Failed));
     }
 }
