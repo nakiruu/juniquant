@@ -47,8 +47,8 @@ no implementation (skill `scripts/` hold non-normative sketches).
 | W5 EODHD prices, splits, dividends | `ingest/src/eodhd.rs`, `quant-ingest eodhd backfill` | **WIP** | Committed and run in full: the lake of 2026-10-13 (data end 2026-10-09) passes `preflight()`; on `design-security-id`, not merged to `main` |
 | W6 EDGAR (fundamentals, filing events, delistings, CIK side of `security_master`) | | Spec only | Bulk file format settled by P5 |
 | W7 FRED / ALFRED (`macro`) | | Spec only | Vintage behaviour settled by P6 |
-| W8 iShares holdings (`etf_holdings`) | `quant-ingest ishares snapshot` | **WIP** | Fails loudly and heals G1 and G5 (`6dbcad3`, `daf9657`); runs daily at 21:00 New York time from a systemd timer ([`operations.md`](operations.md)) |
-| W9 Listings (`listings`) | `quant-ingest listings archive` | **WIP** | Raw archive of the Nasdaq Trader symbol directories since 2026-10-14 (`cd3570c`), daily from the same timer; the parse into `listings` is a later replay of the raw files (DECISIONS D13) |
+| W8 iShares holdings (`etf_holdings`) | `quant-ingest ishares snapshot` | **WIP** | Fails loudly and heals G1 and G5 (`6dbcad3`, `daf9657`); installed 2026-10-14 to run daily at 21:00 New York time from a systemd timer, first scheduled run 2026-10-15 ([`operations.md`](operations.md)) |
+| W9 Listings (`listings`) | `quant-ingest listings archive` | **WIP** | Raw archive of the Nasdaq Trader symbol directories since 2026-10-14 (`cd3570c`), and installed to run daily from the same timer; the parse into `listings` is a later replay of the raw files (DECISIONS D13) |
 | Quality gates G0-G9 | `ingest/src/gates.rs`, `features/src/preflight.jl`, `config/quality_gates.toml` | **WIP** | All built 2026-10-14 (`caaba32`, `3337c25`); `preflight()` passes on the lake of 2026-10-13 (data end 2026-10-09); G10 applies only with a second price source |
 | Panel, models, regime, overlay, portfolio, backtest, ledger, trade summary | | Spec only | |
 | Execution, lock monitor, audit journal, Schwab client | | Spec only | The calendar and symbol crates are the only parts built; the lock rule has golden fixtures and Julia oracles |
@@ -58,8 +58,8 @@ no implementation (skill `scripts/` hold non-normative sketches).
 
 `make check` runs Rust format, clippy (`-D warnings`), tests and rustdoc; Julia parse checks,
 golden fixtures and package tests; the schema registry check; markdown and link checks; and the
-pre-commit hook's own tests. `cargo test --workspace` passes on this branch including the
-uncommitted W5 code (checked 2026-10-11).
+pre-commit hook's own tests. `cargo test --workspace` passed on `i2-probes` on 2026-10-11, when
+the W5 code was still uncommitted (not rerun for this update).
 
 ## Open items
 
@@ -100,7 +100,8 @@ uncommitted W5 code (checked 2026-10-11).
 The plan is [`superpowers/plans/2026-10-14-steps-1-7.md`](superpowers/plans/2026-10-14-steps-1-7.md).
 
 1. Step 1 (this branch): `ishares snapshot` fails loudly and heals G1 and G5, the Nasdaq Trader
-   files are archived raw, and the daily timer runs both. Its first two weeks are checked as
+   files are archived raw, and the daily timer, installed 2026-10-14 (first scheduled run
+   2026-10-15), runs both. Its first two weeks are checked as
    [`operations.md`](operations.md) says; the October month-end file must not be missed.
 2. Step 2: survivorship measured against EDGAR; the owner reviews the report, which closes I2.
 3. Steps 3-5: spin-off share counts, revenue TTM across tags and filers, and the owner decisions

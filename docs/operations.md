@@ -10,10 +10,10 @@ of the two sources that serve only their latest file. The convention for any lat
 | Piece | What |
 |---|---|
 | Script | [`ops/daily.sh`](../ops/daily.sh) |
-| Units | [`quant-daily.service`](../ops/systemd/quant-daily.service) and [`quant-daily.timer`](../ops/systemd/quant-daily.timer), installed as systemd user units |
+| Units | [`quant-daily.service`](../ops/systemd/quant-daily.service) and [`quant-daily.timer`](../ops/systemd/quant-daily.timer), installed as systemd user units that link into this checkout (see [The job runs this checkout](#the-job-runs-this-checkout)) |
 | Schedule | every day at 21:00 New York time; `Persistent=true`, so a run missed while the box was off starts at the next boot |
 | Commands | `quant-ingest ishares snapshot`, then `quant-ingest listings archive`, then `quant-ingest gates g1 g5`; all three always run |
-| Result | the service fails if any of the three exits non-zero, and the journal says which and why |
+| Result | the service fails if any of the three exits non-zero; the journal says which and why, except for a lock timeout, which prints nothing (see [Logs](#logs)) |
 | Environment | `ops/daily.sh` loads `.env` and sets `QUANT_REGISTRY_PATH` and `LAKE_IO_BIN`; nothing else does |
 | Lock | the three commands run under `flock -w 3600 $QUANT_STATE/locks/jobs.lock` (see [The job lock](#the-job-lock)) |
 
@@ -51,6 +51,24 @@ systemctl --user list-timers quant-daily.timer
 - The job needs `.env` with `QUANT_ROOT`, `QUANT_STATE`, `QUANT_CONFIG` and `EODHD_API_KEY`
   (`setup()` requires the key although neither source makes an EODHD call).
 
+## The job runs this checkout
+
+The unit files are links into `/opt/juniquant`, and at 21:00 the job runs whatever the working
+tree holds: `ops/daily.sh`, and the untracked `target/release/quant-ingest` from the branch that
+built it last. Until it is merged, `ops/` exists only on `steps-1-7`.
+
+- Keep this checkout on a branch that contains `ops/` (`steps-1-7` and its descendants, or `main`
+  after the merge). A `git switch` to `main` or `design-security-id` deletes `ops/daily.sh` and the
+  unit files: the next 21:00 run fails with `status=203/EXEC`, and after the next reload or boot
+  the timer is gone.
+- Do not run `cargo build --release` on another branch, or within minutes of 21:00. A binary
+  built on `main` or `design-security-id` has no `listings archive` (the run fails) and an
+  `ishares snapshot` that exits 0 when a fetch fails (a lost file goes unnoticed). And a run that
+  starts while cargo replaces the binary finds none.
+
+Such a failure is loud, but it shows only at the next session start or `is-failed` check, and each
+missed evening loses that day's files.
+
 ## Check that it runs
 
 ```bash
@@ -73,6 +91,11 @@ journalctl --user -u quant-daily --since yesterday
 Each command's own output is in the journal, and a failure ends its part with
 `quant-ingest: <reason>`. A failed fetch is also a row in `data_quality`
 (`source` `iShares`, `NasdaqTrader` or `Gate`).
+
+The one failure with no reason line is a lock timeout. `flock -w 3600` gives up after an hour,
+prints nothing and exits 1, so the journal has only systemd's `status=1/FAILURE` and
+`Failed with result 'exit-code'` lines. Look for a rebuild that held `jobs.lock` (see
+[The job lock](#the-job-lock)).
 
 A good run (2026-10-14, abridged) prints one `ishares:` line per fund, with the as-of date of the
 file, the compaction, one `listings:` line per file, with its creation stamp, and then the G1 and
@@ -124,8 +147,10 @@ flock -w 3600 /srv/quant/state/locks/jobs.lock <command>
 
 A rebuild still running at 21:00 then holds the timer back instead of killing either job, and
 a rebuild started during the daily job waits for it. If a rebuild outlasts the wait, the daily
-job fails (`flock` exits 1), and the day is archived with `systemctl --user start quant-daily.service`
-once the rebuild has ended, before the sources regenerate their files.
+job fails (`flock` exits 1 without a message, see [Logs](#logs)). Start the service once the
+rebuild has ended, but only if it is still before midnight ET: after midnight the run files the
+missed evening's files under the new date's chunk id, and the 21:00 run of that date then skips
+them (see the warning under [Run it by hand](#run-it-by-hand)).
 
 ## Before a panel build
 
@@ -136,6 +161,8 @@ G5. A panel build runs the full `gates` first, then `preflight()`, and does not 
 fail:
 
 ```bash
+# once per checkout: cargo build --release -p lake   (builds lake-io, which preflight.jl needs;
+# Install builds only ingest, and the daily job does not use lake-io)
 cd /opt/juniquant && set -a && . ./.env && set +a
 export PATH="$HOME/.cargo/bin:$PATH" QUANT_REGISTRY_PATH=/opt/juniquant/schemas/registry.json LAKE_IO_BIN=/opt/juniquant/target/release/lake-io
 flock -w 3600 /srv/quant/state/locks/jobs.lock ./target/release/quant-ingest gates
@@ -149,8 +176,16 @@ at 22:06 ET, kept the files as of 2026-10-13 (one observation), so a file seems 
 the day after its as-of date. Then the query's first line, 2026-10-14, appears after the run of
 2026-10-15, and the tenth business day, 2026-10-27, after the run of 2026-10-28.
 
-- Each morning, `journalctl --user -u quant-daily --since yesterday` shows the 21:00 run, with
-  no `quant-ingest:` error line.
+- Each morning, `journalctl --user -u quant-daily --since yesterday` shows the 21:00 run ending
+  in `Finished quant-daily.service`. A failed run ends in `Failed with result` instead, preceded
+  by a `quant-ingest:` line unless it was a lock timeout.
+- On a weekend or holiday the sources are expected to serve the last business day's files again
+  (iShares served Friday's on Sunday 2026-10-11; Nasdaq Trader is still to verify, see
+  `SOURCES.md`). Then the `ishares:` lines repeat the previous as-of date, the `listings:` lines
+  the previous creation stamp, and the compaction line counts the repeated rows as dropped:
+  `duplicates` equals the two files' holdings (371 + 270 = 641 on 2026-10-13's counts) and
+  `rows` stays what it was the night before. That is not a failure. The first weekend is
+  2026-10-17/18.
 - After 10 business days, this query must show every business day once for each ETF
   (`export PATH="$HOME/.duckdb/cli/latest:$PATH"`):
 
