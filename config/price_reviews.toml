@@ -1,7 +1,9 @@
-# Owner reviews of G2 ten-fold jumps (01-data-ingestion/QUALITY-GATES.md G2). Read by
-# `quant-ingest gates g2`; a FIGI without prices is an error.
+# Owner reviews of G2 ten-fold jumps and of the days where our return and the vendor's
+# disagree (01-data-ingestion/QUALITY-GATES.md G2). Read by `quant-ingest gates g2`; a FIGI
+# without prices is an error.
 #
-# [[accept]]   a real move: the jump on `date` is not counted and its bars stay.
+# [[accept]]   a real move: the jump on `date` is not counted and its bars stay; `day_mismatch`
+# does not list that day either.
 # figi = "BBG000XXXXXX"
 # date = "2020-09-23"
 # note = "why"
@@ -11,6 +13,22 @@
 # figi = "BBG000XXXXXX"
 # from = "2014-08-13"
 # to   = "2014-12-31"
+# note = "why"
+#
+# [[drop_dividend]]  bad data: the vendor recorded one distribution as both a split row and a
+# dividend row (EQT 2018-11-13). The dividend whose ex-date is `date` is ignored. The G2
+# reconciliation and `day_mismatch` ignore it; the Julia `tri` will too in a later task.
+# figi = "BBG000XXXXXX"
+# date = "2018-11-13"
+# note = "why"
+#
+# [[distribution]]  a distribution the vendor never recorded (BLUE 2021-11-05). It adjusts
+# prices like a split row: a price before `date` is divided by `ratio`, a positive number
+# (ours is multiplied by it on the bar whose window holds `date`). It never changes the share
+# count. The G2 reconciliation and `day_mismatch` apply it; the Julia `tri` will too in a later task.
+# figi = "BBG000XXXXXX"
+# date = "2021-11-05"
+# ratio = 1.544
 # note = "why"
 
 # Owner review 2026-10-12 (facts from the owner, ranges from the bars).

@@ -1215,6 +1215,22 @@ fn jump_context(
         .map_err(|e| bad(&e))?
         .parse()
         .map_err(|e| bad(&e))?;
+    apply_reviews(&t, index, &mut cx).map_err(|e| bad(&e))?;
+    Ok(cx)
+}
+
+/// Applies the entries of `price_reviews.toml` (`t`) to `cx`: `[[accept]]` (a ten-fold jump or a
+/// mismatch day), `[[exclude]]`, `[[drop_dividend]]` and `[[distribution]]`
+/// (`QUALITY-GATES.md` G2). `index` maps a FIGI to its security index.
+///
+/// # Errors
+/// An entry without a string field it needs, a date that does not parse, a FIGI without prices,
+/// or a `ratio` that is not a positive finite number.
+fn apply_reviews(
+    t: &toml::Table,
+    index: &std::collections::HashMap<&str, u32>,
+    cx: &mut ingest::gates::JumpContext,
+) -> Result<(), String> {
     let entries = |key: &str| {
         t.get(key)
             .and_then(toml::Value::as_array)
@@ -1225,21 +1241,23 @@ fn jump_context(
         e.get(k)
             .and_then(toml::Value::as_str)
             .map(str::to_owned)
-            .ok_or_else(|| bad(&format!("an entry has no string `{k}`")))
+            .ok_or_else(|| format!("an entry has no string `{k}`"))
     };
     let day = |e: &toml::Value, k: &str| {
         let v = field(e, k)?;
-        NaiveDate::parse_from_str(&v, "%Y-%m-%d").map_err(|x| bad(&format!("{v}: {x}")))
+        NaiveDate::parse_from_str(&v, "%Y-%m-%d").map_err(|x| format!("{v}: {x}"))
     };
     let sec = |e: &toml::Value| {
         let figi = field(e, "figi")?;
         index
             .get(figi.as_str())
             .copied()
-            .ok_or_else(|| bad(&format!("{figi} has no prices")))
+            .ok_or_else(|| format!("{figi} has no prices"))
     };
     for e in entries("accept") {
-        cx.accepted.insert((sec(e)?, day(e, "date")?));
+        let (sec, date) = (sec(e)?, day(e, "date")?);
+        cx.accepted.insert((sec, date));
+        cx.reviews.entry(sec).or_default().accepted.insert(date);
     }
     for e in entries("exclude") {
         cx.excluded
@@ -1247,7 +1265,34 @@ fn jump_context(
             .or_default()
             .push((day(e, "from")?, day(e, "to")?));
     }
-    Ok(cx)
+    for e in entries("drop_dividend") {
+        let (sec, date) = (sec(e)?, day(e, "date")?);
+        cx.reviews
+            .entry(sec)
+            .or_default()
+            .drop_dividend
+            .insert(date);
+    }
+    for e in entries("distribution") {
+        let (sec, date) = (sec(e)?, day(e, "date")?);
+        // TOML reads `ratio = 2` as an integer.
+        let ratio = e
+            .get("ratio")
+            .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .ok_or_else(|| {
+                format!(
+                    "the distribution of {} on {date} has no positive finite `ratio`",
+                    field(e, "figi").unwrap_or_default()
+                )
+            })?;
+        cx.reviews
+            .entry(sec)
+            .or_default()
+            .distribution
+            .push((date, ratio));
+    }
+    Ok(())
 }
 
 /// `delistings` rebuilt in full from the lake's `filing_events` (the delisting forms and
@@ -2783,7 +2828,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{archive_listings, g5_chunks, reject_body};
+    use super::{apply_reviews, archive_listings, g5_chunks, reject_body};
 
     fn row(source: &str, entity: &str, chunk: &str, status: Status) -> ChunkRow {
         ChunkRow {
@@ -2812,6 +2857,87 @@ mod tests {
             .map(|c| (c.entity.as_str(), c.chunk.as_str()))
             .collect();
         assert_eq!(read, [("IWF", "latest-2026-10-27")]);
+    }
+
+    /// `price_reviews.toml` as `text`, read for the securities `F0` and `F1`.
+    fn reviews_of(text: &str) -> Result<ingest::gates::JumpContext, String> {
+        let index = std::collections::HashMap::from([("F0", 0), ("F1", 1)]);
+        let mut cx = ingest::gates::JumpContext::default();
+        apply_reviews(&text.parse::<toml::Table>().unwrap(), &index, &mut cx)?;
+        Ok(cx)
+    }
+
+    #[test]
+    fn the_review_loader_reads_the_day_tables() {
+        let cx = reviews_of(
+            r#"
+            [[accept]]
+            figi = "F0"
+            date = "2021-11-05"
+            note = "a real move"
+
+            [[drop_dividend]]
+            figi = "F1"
+            date = "2018-11-13"
+            note = "the vendor recorded the spin-off twice"
+
+            [[distribution]]
+            figi = "F1"
+            date = "2021-11-05"
+            ratio = 1.544
+            note = "never recorded"
+
+            [[distribution]]
+            figi = "F1"
+            date = "2022-01-03"
+            ratio = 2
+            note = "TOML reads a whole number as an integer"
+            "#,
+        )
+        .unwrap();
+        let day = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        assert!(
+            cx.accepted.contains(&(0, day("2021-11-05"))),
+            "the jump check reads it too"
+        );
+        let (f0, f1) = (cx.reviews.get(&0).unwrap(), cx.reviews.get(&1).unwrap());
+        assert!(f0.accepted.contains(&day("2021-11-05")));
+        assert_eq!(
+            f1.drop_dividend,
+            std::collections::HashSet::from([day("2018-11-13")])
+        );
+        assert_eq!(
+            f1.distribution,
+            [(day("2021-11-05"), 1.544), (day("2022-01-03"), 2.0)]
+        );
+        assert_eq!(cx.reviews.len(), 2);
+    }
+
+    #[test]
+    fn the_review_loader_refuses_an_unknown_figi_and_a_bad_ratio() {
+        let entry = |table: &str, figi: &str, extra: &str| {
+            format!("[[{table}]]\nfigi = \"{figi}\"\ndate = \"2021-11-05\"\n{extra}\n")
+        };
+        for (text, why) in [
+            (entry("drop_dividend", "NOPE", ""), "NOPE has no prices"),
+            (
+                entry("distribution", "NOPE", "ratio = 1.5"),
+                "NOPE has no prices",
+            ),
+            (entry("distribution", "F1", ""), "ratio"),
+            (entry("distribution", "F1", "ratio = 0"), "ratio"),
+            (entry("distribution", "F1", "ratio = -1.5"), "ratio"),
+            (entry("distribution", "F1", "ratio = nan"), "ratio"),
+            (entry("distribution", "F1", "ratio = inf"), "ratio"),
+            (entry("distribution", "F1", "ratio = \"1.5\""), "ratio"),
+            (
+                entry("drop_dividend", "F1", "").replace("2021-11-05", "5 Nov"),
+                "5 Nov",
+            ),
+        ] {
+            let err = reviews_of(&text).unwrap_err();
+            assert!(err.contains(why), "{err} for {text}");
+        }
     }
 
     #[test]

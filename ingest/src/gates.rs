@@ -855,6 +855,31 @@ fn rho(splits: &[(NaiveDate, f64)], a: NaiveDate, b: NaiveDate) -> f64 {
         .product()
 }
 
+/// The one-bar total-return factor `G` of `FEATURES.md` §0 from bar `p` to the next bar `b`:
+/// the splits with `p.date < ex <= b.date` scale the close, and each dividend in that window
+/// is scaled by the splits up to its own ex-date. The owner's `reviews` apply: a dropped
+/// dividend is ignored, and a distribution dated in the window multiplies the factor by its ratio.
+fn one_bar_factor(
+    p: &Bar,
+    b: &Bar,
+    splits: &[(NaiveDate, f64)],
+    divs: &[(NaiveDate, f64)],
+    reviews: &DayReviews,
+) -> f64 {
+    let paid: f64 = divs
+        .iter()
+        .filter(|(ex, _)| p.date < *ex && *ex <= b.date && !reviews.drop_dividend.contains(ex))
+        .map(|(ex, a)| a * rho(splits, p.date, *ex))
+        .sum();
+    let distributed: f64 = reviews
+        .distribution
+        .iter()
+        .filter(|(on, _)| p.date < *on && *on <= b.date)
+        .map(|(_, ratio)| ratio)
+        .product();
+    (rho(splits, p.date, b.date) * b.close + paid) / p.close * distributed
+}
+
 fn priced(b: &Bar) -> bool {
     b.close.is_finite() && b.close > 0.0
 }
@@ -884,7 +909,8 @@ pub fn ten_fold_jumps(s: &[Bar], splits: &[(NaiveDate, f64)]) -> Vec<(usize, f64
         .collect()
 }
 
-/// What G2 classifies ten-fold jumps with (`QUALITY-GATES.md` G2), by security index.
+/// What G2 classifies ten-fold jumps with, and the day reviews it applies (`QUALITY-GATES.md`
+/// G2), by security index.
 #[derive(Debug, Clone, Default)]
 pub struct JumpContext {
     /// Jump bars the owner accepted as real moves (`config/price_reviews.toml`).
@@ -899,6 +925,23 @@ pub struct JumpContext {
     pub filed: HashMap<u32, Vec<NaiveDate>>,
     /// `(filing_date, shares_outstanding)` sorted by filing date.
     pub shares: HashMap<u32, Vec<(NaiveDate, f64)>>,
+    /// The owner reviews of a security's one-day returns.
+    pub reviews: HashMap<u32, DayReviews>,
+}
+
+/// The owner reviews (`config/price_reviews.toml`) of one security's one-day returns. The
+/// dropped dividends and the distributions change the factor `G` that the reconciliation and
+/// [`day_mismatches`] compute; the accepted days are the ones [`day_mismatches`] does not list.
+#[derive(Debug, Clone, Default)]
+pub struct DayReviews {
+    /// `[[accept]]` days: the owner accepted the day, so it is not listed.
+    pub accepted: HashSet<NaiveDate>,
+    /// `[[drop_dividend]]` ex-dates: the vendor recorded the distribution twice, as a split row
+    /// and as this dividend, so the dividend is ignored.
+    pub drop_dividend: HashSet<NaiveDate>,
+    /// `[[distribution]]` `(date, ratio)`: a distribution the vendor never recorded. It adjusts
+    /// the prices before `date` like a split row of that `ratio`, and never the share count.
+    pub distribution: Vec<(NaiveDate, f64)>,
 }
 
 /// Days on which two securities close at the same price that make them twins.
@@ -1195,6 +1238,39 @@ fn split_hint(cx: &JumpContext, sec: u32, d: NaiveDate, r: f64) -> String {
     hint
 }
 
+/// The days of one security's `bars` (sorted by date) on which our one-day return and the
+/// vendor's differ by more than 5% (`|ln ours - ln vendor| > ln 1.05`): `(date, ours, vendor)`.
+/// `ours` is the factor `G` of `FEATURES.md` §0 over the `splits` and `divs` between the
+/// previous bar (exclusive) and this one, with the owner's `reviews` applied (a dropped dividend
+/// is ignored, a distribution multiplies it on the bar whose window holds its date). `vendor` is
+/// `adj / previous adj`. Not listed: an accepted day, a day whose `adj` equals the previous one
+/// (a frozen vendor series), and a day without a positive close and `adj` on both bars.
+/// Eligibility is the caller's.
+#[must_use]
+pub fn day_mismatches(
+    bars: &[Bar],
+    splits: &[(NaiveDate, f64)],
+    divs: &[(NaiveDate, f64)],
+    reviews: &DayReviews,
+) -> Vec<(NaiveDate, f64, f64)> {
+    let limit = 1.05_f64.ln();
+    let adjusted = |b: &Bar| b.adj.is_finite() && b.adj > 0.0;
+    bars.windows(2)
+        .filter_map(|w| {
+            let [p, b] = w else { return None };
+            if !(priced(p) && priced(b) && adjusted(p) && adjusted(b))
+                || b.adj == p.adj
+                || reviews.accepted.contains(&b.date)
+            {
+                return None;
+            }
+            let ours = one_bar_factor(p, b, splits, divs, reviews);
+            let vendor = b.adj / p.adj;
+            ((ours.ln() - vendor.ln()).abs() > limit).then_some((b.date, ours, vendor))
+        })
+        .collect()
+}
+
 /// G2 (`QUALITY-GATES.md` §2) over `bars` sorted by `(sec, date)`; `names[sec]` is the FIGI.
 /// Returns `rows` (HARD, at most 0.1% of rows; one offender per failed row, chunk
 /// `rows {date} {why}`), `ten_fold` (HARD, 0: jumps no rule of [`JumpContext`] explains,
@@ -1203,7 +1279,10 @@ fn split_hint(cx: &JumpContext, sec: u32, d: NaiveDate, r: f64) -> String {
 /// at most 0.05% of ticker-days outside the spans), `splits` (WARN) and `reconciliation`
 /// (WARN, at least 99.5% of 20-bar windows within 0.5% of the vendor's adjusted ratio; one
 /// offender per security). A jump is explained by a split with `ex_date` from the previous
-/// bar to one day after the bar.
+/// bar to one day after the bar. The reconciliation applies the owner's day reviews
+/// (`JumpContext::reviews`). The last, `day_mismatch` (WARN), lists the eligible days
+/// [`day_mismatches`] finds that no owner review covers, chunk `day_mismatch {date} ours {x}%
+/// vendor {y}%`.
 #[must_use]
 pub fn price_sanity(
     bars: &[Bar],
@@ -1211,19 +1290,22 @@ pub fn price_sanity(
     splits: &Events,
     divs: &Events,
     cx: &JumpContext,
-) -> [Outcome; 7] {
+) -> [Outcome; 8] {
     let name = |b: &Bar| names.get(b.sec as usize).cloned().unwrap_or_default();
     let none: Vec<(NaiveDate, f64)> = Vec::new();
     let (mut rows, mut ten, mut unscoped, mut jumps, mut split_bad) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut pairs, mut windows, mut within) = (0usize, 0usize, 0usize);
     let (mut recon, mut rejected) = (Vec::new(), Vec::new());
+    let mut mismatch = Vec::new();
+    let no_reviews = DayReviews::default();
     let mut by_reason: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     let twin = twins(bars, names, &cx.filed);
     for s in bars.chunk_by(|a, b| a.sec == b.sec) {
         let sec = s.first().map_or(0, |b| b.sec);
         let sp = splits.get(&sec).unwrap_or(&none);
         let dv = divs.get(&sec).unwrap_or(&none);
+        let reviews = cx.reviews.get(&sec).unwrap_or(&no_reviews);
         let tw = twin.get(&sec).map(Vec::as_slice).unwrap_or_default();
         let (spans, ten_fold) = classify(s, sp, sec, cx, tw);
         let mut masked = vec![false; s.len()];
@@ -1287,13 +1369,27 @@ pub fn price_sanity(
             if !explained(sp, p.date, b.date) && (r >= 1.8 || r <= 0.55) {
                 jumps.push((name(b), format!("{} close ratio {r:.3}", b.date)));
             }
-            let paid: f64 = dv
-                .iter()
-                .filter(|(ex, _)| p.date < *ex && *ex <= b.date)
-                .map(|(ex, a)| a * rho(sp, p.date, *ex))
-                .sum();
             if let Some(x) = g.get_mut(k) {
-                *x = (rho(sp, p.date, b.date) * b.close + paid) / p.close;
+                *x = one_bar_factor(p, b, sp, dv, reviews);
+            }
+        }
+        let on_eligible_day = |d: NaiveDate| {
+            cx.eligible
+                .as_ref()
+                .is_none_or(|e| e.get(&sec).is_some_and(|v| v.binary_search(&d).is_ok()))
+        };
+        // shortcut: a return that starts at a rejected bar is listed too (the reconciliation
+        // skips it); no listed day does today. Skip the `masked` bars if one shows.
+        for (date, ours, vendor) in day_mismatches(s, sp, dv, reviews) {
+            if on_eligible_day(date) {
+                mismatch.push((
+                    names.get(sec as usize).cloned().unwrap_or_default(),
+                    format!(
+                        "{date} ours {:+.1}% vendor {:+.1}%",
+                        (ours - 1.0) * 100.0,
+                        (vendor - 1.0) * 100.0
+                    ),
+                ));
             }
         }
         for (ex, ratio) in sp {
@@ -1414,6 +1510,12 @@ pub fn price_sanity(
             ),
             offenders: recon,
         },
+        count(
+            "day_mismatch",
+            false,
+            "eligible days where our one-day return and the vendor's differ by more than 5%, with no owner review",
+            mismatch,
+        ),
     ]
 }
 
@@ -2331,7 +2433,7 @@ mod tests {
         let names = vec!["A".to_owned(), "B".to_owned(), "C".to_owned()];
         let splits = Events::from([(1, vec![(day(10), 4.0)])]);
         let divs = Events::from([(0, vec![(day(15), 0.1)])]);
-        let [rows, ten, unscoped, spans, jumps, sp, rec] =
+        let [rows, ten, unscoped, spans, jumps, sp, rec, mismatch] =
             price_sanity(&bars, &names, &splits, &divs, &JumpContext::default());
         assert_eq!(
             rows.offenders,
@@ -2358,6 +2460,319 @@ mod tests {
             ["A"],
             "A's dividend differs from the vendor; C's rejected bars are skipped"
         );
+        assert_eq!(
+            (mismatch.level, mismatch.measured),
+            (Level::Ok, Some(0.0)),
+            "every vendor series is flat, so no day is compared"
+        );
+    }
+
+    /// One security's bars, a day apart from 2024-01-01: `(close, adj)` of each.
+    fn bars_of(closes_and_adj: &[(f64, f64)]) -> Vec<Bar> {
+        closes_and_adj
+            .iter()
+            .zip(d("2024-01-01").iter_days())
+            .map(|(&(close, adj), date)| Bar {
+                sec: 0,
+                date,
+                open: close,
+                high: close,
+                low: close,
+                close,
+                volume: 100,
+                adj,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn day_mismatch_flags_a_double_counted_spin_off() {
+        // EQT 2018-11-13: the vendor recorded the spin-off as a split row and a dividend row,
+        // and its own adjusted close fell 1%.
+        let bars = bars_of(&[(100.0, 100.0), (40.0, 99.0)]);
+        let day = bars[1].date;
+        let (splits, divs) = (vec![(day, 2.5)], vec![(day, 60.0)]);
+        assert_eq!(
+            day_mismatches(&bars, &splits, &divs, &DayReviews::default()),
+            vec![(day, 2.5, 0.99)]
+        );
+        let reviews = DayReviews {
+            drop_dividend: HashSet::from([day]),
+            ..DayReviews::default()
+        };
+        assert!(
+            day_mismatches(&bars, &splits, &divs, &reviews).is_empty(),
+            "without the dividend ours is 1.0 against 0.99"
+        );
+    }
+
+    #[test]
+    fn day_mismatch_applies_a_reviewed_distribution() {
+        // BLUE 2021-11-05: no split or dividend row; the raw close fell 47.8%, the vendor's 19.4%.
+        let bars = bars_of(&[(100.0, 100.0), (52.2, 80.6)]);
+        let day = bars[1].date;
+        let got = day_mismatches(&bars, &[], &[], &DayReviews::default());
+        assert_eq!(got.len(), 1, "{got:?}");
+        let (date, ours, vendor) = got[0];
+        assert_eq!(date, day);
+        assert!(
+            (ours - 0.522).abs() < 1e-9 && (vendor - 0.806).abs() < 1e-9,
+            "{got:?}"
+        );
+        let reviews = DayReviews {
+            distribution: vec![(day, 1.544)],
+            ..DayReviews::default()
+        };
+        assert!(
+            day_mismatches(&bars, &[], &[], &reviews).is_empty(),
+            "0.522 x 1.544 is the vendor's 0.806"
+        );
+        // It covers the bar whose window holds its date, not the next one.
+        let bars = bars_of(&[(100.0, 100.0), (52.2, 80.6), (52.3, 80.7)]);
+        assert!(day_mismatches(&bars, &[], &[], &reviews).is_empty());
+    }
+
+    #[test]
+    fn day_mismatch_skips_a_frozen_vendor_series() {
+        // The raw close tripled and the vendor's adjusted close did not move.
+        let bars = bars_of(&[(10.0, 10.0), (30.0, 10.0)]);
+        assert!(day_mismatches(&bars, &[], &[], &DayReviews::default()).is_empty());
+    }
+
+    #[test]
+    fn day_mismatch_skips_an_accepted_day() {
+        let bars = bars_of(&[(100.0, 100.0), (52.2, 80.6)]);
+        let reviews = DayReviews {
+            accepted: HashSet::from([bars[1].date]),
+            ..DayReviews::default()
+        };
+        assert!(day_mismatches(&bars, &[], &[], &reviews).is_empty());
+        assert_eq!(
+            day_mismatches(&bars, &[], &[], &DayReviews::default()).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn day_mismatch_adds_every_dividend_between_two_bars() {
+        // Friday 2024-01-05 to Monday 2024-01-08. The Friday's $12 belongs to the Friday's own
+        // return; the Saturday's $8 and the Monday's $12 belong to this one.
+        let bar = |date: &str, close, adj| Bar {
+            sec: 0,
+            date: d(date),
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 100,
+            adj,
+        };
+        let bars = [
+            bar("2024-01-05", 100.0, 100.0),
+            bar("2024-01-08", 80.0, 150.0),
+        ];
+        let divs = [
+            (d("2024-01-05"), 12.0),
+            (d("2024-01-06"), 8.0),
+            (d("2024-01-08"), 12.0),
+        ];
+        assert_eq!(
+            day_mismatches(&bars, &[], &divs, &DayReviews::default()),
+            vec![(d("2024-01-08"), 1.0, 1.5)],
+            "(80 + 8 + 12) / 100"
+        );
+    }
+
+    #[test]
+    fn day_mismatch_scales_a_dividend_only_by_the_splits_up_to_its_ex_date() {
+        // FEATURES.md section 0: the Saturday's $10 comes before the Monday's 2-for-1 split.
+        let bar = |date: &str, close, adj| Bar {
+            sec: 0,
+            date: d(date),
+            open: close,
+            high: close,
+            low: close,
+            close,
+            volume: 100,
+            adj,
+        };
+        let bars = [
+            bar("2024-01-05", 100.0, 100.0),
+            bar("2024-01-08", 45.0, 150.0),
+        ];
+        assert_eq!(
+            day_mismatches(
+                &bars,
+                &[(d("2024-01-08"), 2.0)],
+                &[(d("2024-01-06"), 10.0)],
+                &DayReviews::default()
+            ),
+            vec![(d("2024-01-08"), 1.0, 1.5)],
+            "(2 x 45 + 10) / 100, not (2 x 45 + 2 x 10) / 100"
+        );
+    }
+
+    #[test]
+    fn day_mismatch_needs_more_than_five_percent_either_way() {
+        for (vendor, listed) in [
+            (1.04, false),
+            (1.06, true),
+            (1.0 / 1.04, false),
+            (1.0 / 1.06, true),
+        ] {
+            let bars = bars_of(&[(100.0, 100.0), (100.0, 100.0 * vendor)]);
+            let got = day_mismatches(&bars, &[], &[], &DayReviews::default());
+            assert_eq!(!got.is_empty(), listed, "vendor {vendor}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn day_mismatch_skips_bars_without_a_price_or_an_adjusted_close() {
+        let bars = bars_of(&[
+            (100.0, 100.0),
+            (50.0, f64::NAN),
+            (50.0, 100.0),
+            (0.0, 120.0),
+            (50.0, 100.0),
+            (50.0, f64::INFINITY),
+        ]);
+        let got = day_mismatches(&bars, &[], &[], &DayReviews::default());
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn g2_lists_the_eligible_days_where_the_returns_disagree() {
+        let day = |k: u64| d("2024-01-01") + chrono::Days::new(k);
+        // On day 10 every raw close falls 20% and every vendor's adjusted close rises 5%.
+        let mut bars: Vec<Bar> = (0..5)
+            .flat_map(|sec| {
+                (0..20).map(move |k| {
+                    let (close, adj) = if k < 10 { (10.0, 10.0) } else { (8.0, 10.5) };
+                    Bar {
+                        sec,
+                        date: d("2024-01-01") + chrono::Days::new(k),
+                        open: close,
+                        high: close,
+                        low: close,
+                        close,
+                        volume: 100,
+                        adj,
+                    }
+                })
+            })
+            .collect();
+        bars.sort_by_key(|b| (b.sec, b.date));
+        let names: Vec<String> = ["A", "B", "C", "D", "E"].map(String::from).to_vec();
+        let cx = JumpContext {
+            // B is eligible on another day, E on none.
+            eligible: Some(HashMap::from([
+                (0, vec![day(10)]),
+                (1, vec![day(3)]),
+                (2, vec![day(10)]),
+                (3, vec![day(10)]),
+            ])),
+            // C is accepted; D has a distribution that explains the vendor's return.
+            reviews: HashMap::from([
+                (
+                    2,
+                    DayReviews {
+                        accepted: HashSet::from([day(10)]),
+                        ..DayReviews::default()
+                    },
+                ),
+                (
+                    3,
+                    DayReviews {
+                        distribution: vec![(day(10), 1.3125)],
+                        ..DayReviews::default()
+                    },
+                ),
+            ]),
+            ..JumpContext::default()
+        };
+        let [.., mismatch] = price_sanity(&bars, &names, &Events::new(), &Events::new(), &cx);
+        assert_eq!(mismatch.chunk, "day_mismatch");
+        assert_eq!(
+            (mismatch.level, mismatch.measured),
+            (Level::Warn, Some(1.0))
+        );
+        assert_eq!(
+            mismatch.offenders,
+            vec![(
+                "A".to_owned(),
+                format!("{} ours -20.0% vendor +5.0%", day(10))
+            )]
+        );
+        // Without a universe every day is in scope; the reviews still apply.
+        let all = JumpContext {
+            reviews: cx.reviews.clone(),
+            ..JumpContext::default()
+        };
+        let [.., mismatch] = price_sanity(&bars, &names, &Events::new(), &Events::new(), &all);
+        let who: Vec<&str> = mismatch.offenders.iter().map(|o| o.0.as_str()).collect();
+        assert_eq!(who, ["A", "B", "E"]);
+    }
+
+    #[test]
+    fn g2_reconciliation_applies_the_day_reviews() {
+        let day = |k: u64| d("2024-01-01") + chrono::Days::new(k);
+        // On day 15 A pays a $0.10 dividend the vendor ignores, and B's close falls 48% while
+        // the vendor's adjusted close falls 20%.
+        let mut bars: Vec<Bar> = (0..2)
+            .flat_map(|sec| {
+                (0..30).map(move |k| {
+                    let (close, adj) = if sec == 1 && k >= 15 {
+                        (5.2, 8.0)
+                    } else {
+                        (10.0, 10.0)
+                    };
+                    Bar {
+                        sec,
+                        date: d("2024-01-01") + chrono::Days::new(k),
+                        open: close,
+                        high: close,
+                        low: close,
+                        close,
+                        volume: 100,
+                        adj,
+                    }
+                })
+            })
+            .collect();
+        bars.sort_by_key(|b| (b.sec, b.date));
+        let names: Vec<String> = ["A", "B"].map(String::from).to_vec();
+        let divs = Events::from([(0, vec![(day(15), 0.1)])]);
+        let [.., unreviewed, _] = price_sanity(
+            &bars,
+            &names,
+            &Events::new(),
+            &divs,
+            &JumpContext::default(),
+        );
+        let who: Vec<&str> = unreviewed.offenders.iter().map(|o| o.0.as_str()).collect();
+        assert_eq!(who, ["A", "B"]);
+        let cx = JumpContext {
+            reviews: HashMap::from([
+                (
+                    0,
+                    DayReviews {
+                        drop_dividend: HashSet::from([day(15)]),
+                        ..DayReviews::default()
+                    },
+                ),
+                (
+                    1,
+                    DayReviews {
+                        distribution: vec![(day(15), 0.8 / 0.52)],
+                        ..DayReviews::default()
+                    },
+                ),
+            ]),
+            ..JumpContext::default()
+        };
+        let [.., reviewed, _] = price_sanity(&bars, &names, &Events::new(), &divs, &cx);
+        assert!(reviewed.offenders.is_empty(), "{:?}", reviewed.offenders);
+        assert_eq!(reviewed.level, Level::Ok);
     }
 
     #[test]
@@ -2480,6 +2895,7 @@ mod tests {
             eligible: Some(HashMap::from([(5, vec![day(50)])])),
             item503: HashMap::from([(5, vec![day(45)])]),
             shares: HashMap::new(),
+            reviews: HashMap::new(),
             filed: HashMap::from([
                 (9, vec![day(10)]),
                 (10, vec![day(10), day(120)]),
