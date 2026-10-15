@@ -1381,7 +1381,7 @@ fn write_delistings(s: &Setup) -> Result<String, String> {
 /// with `source = Gate`, an aggregate per sub-check and one row per offender. Exits non-zero
 /// when a HARD check fails or cannot run.
 fn gates(rest: &[&str]) -> Result<(), String> {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     use arrow::array::{Array, AsArray, StringArray};
     use arrow::datatypes::{Date32Type, Float64Type, TimestampNanosecondType};
@@ -1395,8 +1395,11 @@ fn gates(rest: &[&str]) -> Result<(), String> {
     let (g7, g8) = (want("g7"), want("g8"));
     let s = setup("gates")?;
     let e = |e: lake::LakeError| e.to_string();
-    let ciks: HashSet<String> = filer_securities(&s.lake)?.into_keys().collect();
+    let filers = filer_securities(&s.lake)?;
+    let ciks: HashSet<String> = filers.keys().cloned().collect();
     let mut results: Vec<(&'static str, &'static str, Outcome)> = Vec::new();
+    // G8 `edgar_survivorship`: `(year, matched, total)`, written after the aggregates.
+    let mut survivorship_years = Vec::new();
     if want("g1") {
         for o in gate_g1(&s)? {
             results.push(("G1", "manifest", o));
@@ -1483,6 +1486,29 @@ fn gates(rest: &[&str]) -> Result<(), String> {
             }
         }
     }
+    // The landed quarterly form index, read once. G7 checks its 10-K/10-Q from 2011-07; G8 also
+    // needs the Form 25 and the reports back to 2005 (the audit's look-back from 2006-06-01).
+    let (mut lines, mut unlanded) = (Vec::new(), Vec::new());
+    if g7 || g8 {
+        for (y, q) in ingest::edgar::quarters(if g8 { (2005, 1) } else { (2011, 3) }, s.today) {
+            let chunk = format!("{y}q{q}");
+            match s
+                .manifest
+                .landed(("sec_bulk", "form_idx", &chunk))
+                .map_err(|e| e.to_string())?
+            {
+                Some((p, _, _)) => {
+                    let body = ingest::infra::landing::read(std::path::Path::new(&p))
+                        .map_err(|e| e.to_string())?;
+                    lines.extend(ingest::edgar::index_lines(
+                        &body,
+                        &["10-K", "10-Q", "25", "25-NSE"],
+                    ));
+                }
+                None => unlanded.push(chunk),
+            }
+        }
+    }
     if g7 {
         let b = s
             .lake
@@ -1566,22 +1592,6 @@ fn gates(rest: &[&str]) -> Result<(), String> {
                 .map(|&i| uc.value(i).to_owned())
                 .collect()
         };
-        let (mut lines, mut unlanded) = (Vec::new(), Vec::new());
-        for (y, q) in ingest::edgar::quarters((2011, 3), s.today) {
-            let chunk = format!("{y}q{q}");
-            match s
-                .manifest
-                .landed(("sec_bulk", "form_idx", &chunk))
-                .map_err(|e| e.to_string())?
-            {
-                Some((p, _, _)) => {
-                    let body = ingest::infra::landing::read(std::path::Path::new(&p))
-                        .map_err(|e| e.to_string())?;
-                    lines.extend(ingest::edgar::index_lines(&body, &["10-K", "10-Q"]));
-                }
-                None => unlanded.push(chunk),
-            }
-        }
         for o in gates::validate_filings(&rows, s.today, &cal) {
             results.push(("G7", "fundamentals", o));
         }
@@ -1607,6 +1617,8 @@ fn gates(rest: &[&str]) -> Result<(), String> {
             }
         }
         let [mut idx, no_xbrl] = gates::index_misses(&unmatched, checked, &with_facts);
+        // An earlier quarter the index lacks is G8's concern (chunk ids sort by time).
+        let unlanded: Vec<_> = unlanded.iter().filter(|c| c.as_str() >= "2011q3").collect();
         if !unlanded.is_empty() {
             idx.level = Level::Fail;
             idx.note = format!("form.idx not landed for {unlanded:?}; {}", idx.note);
@@ -1684,6 +1696,47 @@ fn gates(rest: &[&str]) -> Result<(), String> {
         let mut o = gates::unexplained_ends(&last, cutoff, &explained);
         o.note = format!("{}; cutoff {cutoff}", o.note);
         results.push(("G8", "delistings", o));
+        // The audit's benchmark: of the issuers EDGAR shows delisted, the share the prices hold.
+        let filings: Vec<_> = lines
+            .iter()
+            .map(|l| (l.form.clone(), l.company.clone(), l.cik.clone(), l.date))
+            .collect();
+        let before = NaiveDate::from_ymd_opt(s.today.year(), 1, 1).ok_or("no 1 January")?;
+        let issuers = gates::delisted_issuers(&filings, before);
+        // Per CIK the latest last bar of its priced securities, predecessor spells included.
+        let by_cik: HashMap<String, NaiveDate> = filers
+            .iter()
+            .filter_map(|(cik, secs)| {
+                let newest = secs.iter().filter_map(|x| last.get(&x.figi)).max()?;
+                Some((cik.clone(), *newest))
+            })
+            .collect();
+        // Per normalized name the latest last bar of the priced securities without a CIK.
+        let m = s
+            .lake
+            .read_dataset("security_master", Some(&["figi", "cik", "name"]), &[], None)
+            .map_err(e)?;
+        let (figi, cik, name) = (
+            m.column(0).as_string::<i32>(),
+            m.column(1).as_string::<i32>(),
+            m.column(2).as_string::<i32>(),
+        );
+        let mut by_name: HashMap<String, NaiveDate> = HashMap::new();
+        for i in (0..m.num_rows()).filter(|&i| !cik.is_valid(i)) {
+            if let Some(d) = last.get(figi.value(i)) {
+                let newest = by_name
+                    .entry(ingest::identity::name_key(name.value(i)))
+                    .or_insert(*d);
+                *newest = (*newest).max(*d);
+            }
+        }
+        let (mut o, years) = gates::edgar_survivorship(&issuers, &by_cik, &by_name);
+        if !unlanded.is_empty() {
+            o.level = Level::Warn;
+            o.note = format!("form.idx not landed for {unlanded:?}; {}", o.note);
+        }
+        results.push(("G8", "prices", o));
+        survivorship_years = years;
     }
     let mut hard_fail = Vec::new();
     for (gate, dataset, o) in &results {
@@ -1729,6 +1782,38 @@ fn gates(rest: &[&str]) -> Result<(), String> {
                 },
             );
         }
+    }
+    // A year of `edgar_survivorship` is a row of its own (entity = the year) with its own level:
+    // WARN under the threshold, OK from it.
+    for (year, matched, total) in survivorship_years {
+        let share = matched as f64 / total as f64;
+        let (level, label) = if share < gates::EDGAR_SHARE_MIN {
+            (Level::Warn, "WARN")
+        } else {
+            (Level::Ok, "OK")
+        };
+        let note = format!("matched {matched} of {total}");
+        println!(
+            "G8 {:<22} {label:<4} {year}: {note} ({:.1}%)",
+            "edgar_survivorship",
+            share * 100.0
+        );
+        s.quality.push_gate(
+            Row {
+                source: "Gate",
+                dataset: "prices".into(),
+                entity: year.to_string(),
+                chunk: format!("edgar_survivorship {note}"),
+                level,
+                attempts: 1,
+                notes: Some(note),
+            },
+            Check {
+                id: "G8",
+                measured: Some(share),
+                threshold: Some(gates::EDGAR_SHARE_MIN),
+            },
+        );
     }
     s.quality.write(&s.lake).map_err(e)?;
     if hard_fail.is_empty() {

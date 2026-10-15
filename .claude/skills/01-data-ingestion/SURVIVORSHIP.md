@@ -173,6 +173,24 @@ weight, split by `gap_reason`. The denominator is membership, which does not
 depend on prices, so a name that vanished from the vendor is counted, not
 silently dropped from the universe.
 
+**Against EDGAR (gate G8 `edgar_survivorship`, 2026-10-14).** The member-day table counts only
+names that were once in an ETF, and the broad universe (D20) has no membership before the first
+snapshot, so a delisted company that was never a member is in none of the numbers above. This
+check takes EDGAR's side, by the method of the audit of 2026-10-12. The population is the CIKs
+of the quarterly `form.idx` whose latest Form 25 or 25-NSE falls from 2006-06-01 to the end of
+the last complete calendar year, whose last 10-K or 10-Q is within 400 days of it (before or
+after), and whose name on their latest filing holds neither "acquisition" nor "blank check"
+(a SPAC). A CIK is held when a priced FIGI of it (`security_master.cik`, or a `cik` spell of
+any source) has a last bar no earlier than 60 days before the Form 25; a priced security without
+a CIK holds the issuer when its `identity::name_key` is the issuer's and its last bar lies from
+120 days before to 30 days after the Form 25. The result is `matched M of N` per year of the
+Form 25 (a `data_quality` row with `entity` = the year and `chunk` `edgar_survivorship matched
+M of N`, WARN under 90%) and the share of all issuers (`entity = *`). First measure, on the
+2026-10-13 lake: 4,101 of 5,654 issuers (72.5%), every year under 90%, from 62.8% (2009) to
+84.7% (2021). The audit's years, 2006-2017, give 2,389 of 3,402 (70.2%) where it found
+41-55%. The match is by CIK and name only: a company that has no CIK in `security_master`
+and a different name in EODHD than in EDGAR counts as missing.
+
 **Label counts.** The panel build adds, per year and horizon, the number of
 labels by `label_flag` (`bankrupt`, `acquired`, `survivorship_gap`,
 `immature`, `data_gap`; `02-panel-construction/TARGETS.md` §3), so the

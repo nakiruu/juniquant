@@ -477,6 +477,8 @@ pub const PERIODIC: [&str; 6] = ["10-K", "10-Q", "10-K/A", "10-Q/A", "10-KT", "1
 pub struct IndexLine {
     /// Form type.
     pub form: String,
+    /// Company name as the index prints it (inner spaces collapsed to one).
+    pub company: String,
     /// 10-digit CIK.
     pub cik: String,
     /// Date filed.
@@ -487,7 +489,8 @@ pub struct IndexLine {
 
 /// The lines of a form index body (daily or quarterly) with one of `forms`.
 /// Parsed from the right of each line (file name, date, CIK): the header's column positions
-/// do not match the data, and form types and company names can hold spaces.
+/// do not match the data, and form types and company names can hold spaces. The company is what
+/// is left between the form type and the CIK.
 #[must_use]
 pub fn index_lines(body: &[u8], forms: &[&str]) -> Vec<IndexLine> {
     String::from_utf8_lossy(body)
@@ -497,11 +500,12 @@ pub fn index_lines(body: &[u8], forms: &[&str]) -> Vec<IndexLine> {
             let form = forms
                 .iter()
                 .find(|f| l.strip_prefix(**f).is_some_and(|r| r.starts_with("  ")))?;
-            let mut t = l.split_whitespace().rev();
+            let mut t = l.strip_prefix(*form)?.split_whitespace().rev();
             let (file, date, cik) = (t.next()?, t.next()?, t.next()?);
             let n: u64 = cik.parse().ok()?;
             Some(IndexLine {
                 form: (*form).to_owned(),
+                company: t.rev().collect::<Vec<_>>().join(" "),
                 cik: format!("{n:010}"),
                 date: NaiveDate::parse_from_str(date, "%Y-%m-%d")
                     .or_else(|_| NaiveDate::parse_from_str(date, "%Y%m%d"))
@@ -567,6 +571,24 @@ mod tests {
         assert_eq!(
             daily_index_url(d("2026-10-09")),
             "https://www.sec.gov/Archives/edgar/daily-index/2026/QTR4/form.20261009.idx"
+        );
+    }
+
+    #[test]
+    fn index_lines_carry_the_company_name() {
+        let body = b"25-NSE           Fortune  Brands, Inc.                                         1234567     2010-03-01  edgar/data/1234567/0001-10-000001.txt\n25               ALTIGEN COMMUNICATIONS INC                                    1003607     2010-03-15  edgar/data/1003607/0001144204-10-013326.txt         \n10-K             10 AND 25 INC                                                 42          20100301    edgar/data/42/x.txt\n";
+        let l = index_lines(body, &["10-K", "25", "25-NSE"]);
+        let got: Vec<_> = l
+            .iter()
+            .map(|l| (l.form.as_str(), l.company.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("25-NSE", "Fortune Brands, Inc."),
+                ("25", "ALTIGEN COMMUNICATIONS INC"),
+                ("10-K", "10 AND 25 INC"),
+            ]
         );
     }
 

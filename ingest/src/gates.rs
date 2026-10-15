@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use chrono::{Datelike, NaiveDate};
 
 use crate::edgar::IndexLine;
+use crate::identity::name_key;
 use crate::infra::landing::sha256_hex;
 use crate::infra::manifest::{ChunkRow, Status};
 use crate::infra::quality::Level;
@@ -482,6 +483,128 @@ pub fn unexplained_ends(
         "ended series with no delisting or gap row",
         out,
     )
+}
+
+/// G8 `edgar_survivorship`: every year's share of the delisted issuers the lake holds, at least.
+pub const EDGAR_SHARE_MIN: f64 = 0.90;
+
+/// An issuer EDGAR shows delisted (G8 `edgar_survivorship`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issuer {
+    /// 10-digit CIK.
+    pub cik: String,
+    /// The name on the CIK's latest filing.
+    pub company: String,
+    /// The CIK's latest Form 25 or 25-NSE.
+    pub form25: NaiveDate,
+}
+
+/// The issuers EDGAR shows delisted, by the method of the audit of 2026-10-12, from form-index
+/// rows `(form, company, cik, filed)`; forms other than `10-K`, `10-Q`, `25` and `25-NSE` are
+/// ignored. A CIK is one when its latest Form 25 falls from 2006-06-01 up to `before` (the year
+/// of a later one is not complete), its last 10-K/10-Q is within 400 days of that Form 25 on
+/// either side, and its name holds neither "acquisition" nor "blank check" (a SPAC), in any case.
+/// `company` is the name on the CIK's latest filing (the greater name on a tie), so the answer
+/// does not depend on row order. Sorted by CIK.
+#[must_use]
+pub fn delisted_issuers(
+    idx: &[(String, String, String, NaiveDate)],
+    before: NaiveDate,
+) -> Vec<Issuer> {
+    #[derive(Default)]
+    struct Seen<'a> {
+        periodic: Option<NaiveDate>,
+        form25: Option<NaiveDate>,
+        latest: Option<(NaiveDate, &'a str)>,
+    }
+    let mut seen: BTreeMap<&str, Seen> = BTreeMap::new();
+    for (form, company, cik, filed) in idx {
+        let periodic = matches!(form.as_str(), "10-K" | "10-Q");
+        if periodic || matches!(form.as_str(), "25" | "25-NSE") {
+            let s = seen.entry(cik).or_default();
+            let known = if periodic {
+                &mut s.periodic
+            } else {
+                &mut s.form25
+            };
+            *known = (*known).max(Some(*filed));
+            s.latest = s.latest.max(Some((*filed, company)));
+        }
+    }
+    let start = NaiveDate::from_ymd_opt(2006, 6, 1).unwrap_or_default();
+    seen.into_iter()
+        .filter_map(|(cik, s)| {
+            let (periodic, form25, (_, company)) = (s.periodic?, s.form25?, s.latest?);
+            let spac = company.to_lowercase();
+            ((start..before).contains(&form25)
+                && (form25 - periodic).num_days().abs() <= 400
+                && !spac.contains("acquisition")
+                && !spac.contains("blank check"))
+            .then(|| Issuer {
+                cik: cik.to_owned(),
+                company: company.to_owned(),
+                form25,
+            })
+        })
+        .collect()
+}
+
+/// G8 `edgar_survivorship`: how many of `issuers` the lake's prices hold, by year of the Form 25.
+/// An issuer is held when a priced FIGI of its CIK (`by_cik`: the latest last bar among the
+/// FIGIs the CIK files for) ends no earlier than 60 days before the Form 25, or a priced
+/// security without a CIK has the same [`name_key`] (`by_name`: the latest last bar of those)
+/// and ends from 120 days before to 30 days after it.
+///
+/// The [`Outcome`] has the share of all issuers as `measured`; it is WARN, never FAIL, when a
+/// year is under [`EDGAR_SHARE_MIN`], and also when there is nothing to measure. The years
+/// follow as `(year, matched, total)`, oldest first: the caller writes each as a row with the
+/// year as the entity and the note `matched {matched} of {total}`.
+#[must_use]
+pub fn edgar_survivorship(
+    issuers: &[Issuer],
+    by_cik: &HashMap<String, NaiveDate>,
+    by_name: &HashMap<String, NaiveDate>,
+) -> (Outcome, Vec<(i32, usize, usize)>) {
+    let days = chrono::Days::new;
+    let mut by_year: BTreeMap<i32, (usize, usize)> = BTreeMap::new();
+    for i in issuers {
+        let held = by_cik
+            .get(&i.cik)
+            .is_some_and(|last| *last >= i.form25 - days(60))
+            || by_name
+                .get(&name_key(&i.company))
+                .is_some_and(|last| (i.form25 - days(120)..=i.form25 + days(30)).contains(last));
+        let (matched, total) = by_year.entry(i.form25.year()).or_default();
+        *matched += usize::from(held);
+        *total += 1;
+    }
+    let years: Vec<_> = by_year.into_iter().map(|(y, (m, n))| (y, m, n)).collect();
+    let (matched, total) = years
+        .iter()
+        .fold((0, 0), |(a, b), (_, m, n)| (a + m, b + n));
+    let share = (total > 0).then(|| matched as f64 / total as f64);
+    let under = years
+        .iter()
+        .any(|(_, m, n)| (*m as f64 / *n as f64) < EDGAR_SHARE_MIN);
+    let outcome = Outcome {
+        chunk: "edgar_survivorship",
+        level: if share.is_some() && !under {
+            Level::Ok
+        } else {
+            Level::Warn
+        },
+        measured: share,
+        threshold: Some(EDGAR_SHARE_MIN),
+        note: match share {
+            Some(s) => format!(
+                "matched {matched} of {total} issuers EDGAR shows delisted ({:.1}%)",
+                s * 100.0
+            ),
+            None => "no issuer EDGAR shows delisted".into(),
+        },
+        offenders: Vec::new(),
+    };
+    (outcome, years)
 }
 
 /// G0: the calendar's trading days in `[from, to]` against the dates of the SPY bars. Either
@@ -1952,6 +2075,7 @@ mod tests {
 
         let line = |acc: &str, form: &str| IndexLine {
             form: form.into(),
+            company: "A INC".into(),
             cik: "0000000001".into(),
             date: d("2024-02-05"),
             accession: acc.into(),
@@ -1990,6 +2114,149 @@ mod tests {
             o.offenders,
             vec![("B".to_owned(), "prices end 2020-01-02".to_owned())]
         );
+    }
+
+    fn idx(rows: &[(&str, &str, &str, &str)]) -> Vec<(String, String, String, NaiveDate)> {
+        rows.iter()
+            .map(|(f, c, k, on)| ((*f).into(), (*c).into(), (*k).into(), d(on)))
+            .collect()
+    }
+
+    #[test]
+    fn delisted_issuers_applies_the_audit_filters() {
+        let rows = idx(&[
+            // Kept: a 10-K in 2009 and a Form 25 in 2010.
+            ("10-K", "ALPHA INC", "0000000001", "2009-03-01"),
+            ("25", "ALPHA INC", "0000000001", "2010-03-01"),
+            // Dropped: a SPAC by name, in any case.
+            ("10-Q", "XYZ ACQUISITION CORP", "0000000002", "2009-11-09"),
+            ("25", "XYZ ACQUISITION CORP", "0000000002", "2010-03-01"),
+            ("10-Q", "Gamma Blank Check Co", "0000000003", "2009-11-09"),
+            ("25-NSE", "Gamma Blank Check Co", "0000000003", "2010-03-01"),
+            // Dropped: the Form 25 comes three years after the last 10-K.
+            ("10-K", "OLD INC", "0000000004", "2007-03-01"),
+            ("25", "OLD INC", "0000000004", "2010-03-01"),
+            // Kept under the later of its two names, which also decides the SPAC test.
+            ("10-K", "DELTA ACQUISITION CORP", "0000000005", "2008-03-01"),
+            ("10-K", "DELTA TECH INC", "0000000005", "2009-03-01"),
+            ("25-NSE", "DELTA TECH INC", "0000000005", "2010-03-01"),
+            // Not periodic reports or Form 25: no issuer.
+            ("10-K405", "EPS INC", "0000000006", "2009-03-01"),
+            ("8-K", "EPS INC", "0000000006", "2010-02-01"),
+            ("25", "EPS INC", "0000000006", "2010-03-01"),
+        ]);
+        let issuer = |cik: &str, company: &str| Issuer {
+            cik: cik.into(),
+            company: company.into(),
+            form25: d("2010-03-01"),
+        };
+        assert_eq!(
+            delisted_issuers(&rows, d("2026-01-01")),
+            [
+                issuer("0000000001", "ALPHA INC"),
+                issuer("0000000005", "DELTA TECH INC")
+            ]
+        );
+    }
+
+    #[test]
+    fn delisted_issuers_bounds_the_form_25_and_the_gap() {
+        let kept = |periodic: &str, form25: &str| {
+            let rows = idx(&[
+                ("10-K", "EPS INC", "0000000001", periodic),
+                ("25-NSE", "EPS INC", "0000000001", form25),
+            ]);
+            delisted_issuers(&rows, d("2026-01-01")).len() == 1
+        };
+        // Form 25 from 2006-06-01, and in a year that is complete (before `before`).
+        assert!(kept("2006-05-01", "2006-06-01") && !kept("2006-05-01", "2006-05-31"));
+        assert!(kept("2025-11-01", "2025-12-31") && !kept("2025-11-01", "2026-01-01"));
+        // The last report within 400 days of the Form 25, before it or after it.
+        assert!(kept("2009-01-25", "2010-03-01") && !kept("2009-01-24", "2010-03-01"));
+        assert!(kept("2011-04-05", "2010-03-01") && !kept("2011-04-06", "2010-03-01"));
+        // A later Form 25 replaces the earlier one: 2009-03-01 is 365 days before the first.
+        let rows = idx(&[
+            ("10-K", "EPS INC", "0000000001", "2009-03-01"),
+            ("25", "EPS INC", "0000000001", "2010-03-01"),
+            ("25", "EPS INC", "0000000001", "2012-03-01"),
+        ]);
+        assert!(delisted_issuers(&rows, d("2026-01-01")).is_empty());
+    }
+
+    #[test]
+    fn edgar_survivorship_matches_by_cik_then_name() {
+        let issuer = |cik: &str, company: &str| Issuer {
+            cik: cik.into(),
+            company: company.into(),
+            form25: d("2010-03-01"),
+        };
+        let issuers = [
+            issuer("0000000001", "ALPHA INC"),
+            issuer("0000000002", "Beta Corp."),
+            issuer("0000000003", "GAMMA INC"),
+        ];
+        // A: a priced FIGI of its CIK ends nine days before the Form 25.
+        let by_cik = HashMap::from([("0000000001".to_owned(), d("2010-02-20"))]);
+        // B: no CIK in the lake; a security of the same normalized name ends 14 days before.
+        let by_name = HashMap::from([("BETA".to_owned(), d("2010-02-15"))]);
+        let (o, years) = edgar_survivorship(&issuers, &by_cik, &by_name);
+        assert_eq!(years, [(2010, 2, 3)]);
+        assert_eq!(
+            (o.chunk, o.level, o.threshold),
+            ("edgar_survivorship", Level::Warn, Some(0.90))
+        );
+        assert!((o.measured.unwrap() - 2.0 / 3.0).abs() < 1e-12);
+        assert!(o.note.starts_with("matched 2 of 3"), "{}", o.note);
+    }
+
+    #[test]
+    fn edgar_survivorship_windows_and_levels() {
+        // A Form 25 on 2010-03-01: the CIK's window opens 60 days before it, the name's 120
+        // days before and closes 30 days after.
+        let hit = |last: &str, by_cik: bool| {
+            let issuers = [Issuer {
+                cik: "0000000001".into(),
+                company: "DELTA INC".into(),
+                form25: d("2010-03-01"),
+            }];
+            let (cik, name) = if by_cik {
+                (
+                    HashMap::from([("0000000001".to_owned(), d(last))]),
+                    HashMap::new(),
+                )
+            } else {
+                (
+                    HashMap::new(),
+                    HashMap::from([("DELTA".to_owned(), d(last))]),
+                )
+            };
+            edgar_survivorship(&issuers, &cik, &name).1 == [(2010, 1, 1)]
+        };
+        assert!(hit("2009-12-31", true) && !hit("2009-12-30", true));
+        assert!(hit("2030-01-01", true), "a series that trades on is held");
+        assert!(hit("2009-11-01", false) && !hit("2009-10-31", false));
+        assert!(hit("2010-03-31", false) && !hit("2010-04-01", false));
+
+        // Years at 90% or better are OK, and the share is of all issuers. With no issuer there is
+        // nothing measured, which is WARN, not OK.
+        let issuer = |n: u32, on: &str| Issuer {
+            cik: format!("{n:010}"),
+            company: format!("NAME{n}"),
+            form25: d(on),
+        };
+        let issuers: Vec<_> = (1..=10)
+            .map(|n| issuer(n, "2010-03-01"))
+            .chain((11..=20).map(|n| issuer(n, "2011-03-01")))
+            .collect();
+        let by_cik: HashMap<_, _> = (1..=20)
+            .filter(|n| *n != 10)
+            .map(|n| (format!("{n:010}"), d("2012-01-01")))
+            .collect();
+        let (o, years) = edgar_survivorship(&issuers, &by_cik, &HashMap::new());
+        assert_eq!(years, [(2010, 9, 10), (2011, 10, 10)]);
+        assert_eq!((o.level, o.measured), (Level::Ok, Some(0.95)));
+        let (o, years) = edgar_survivorship(&[], &HashMap::new(), &HashMap::new());
+        assert_eq!((o.level, o.measured, years.len()), (Level::Warn, None, 0));
     }
 
     #[test]
