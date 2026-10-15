@@ -32,9 +32,12 @@ tells them apart. Scale both numbers by 10^k, k = 0..4, until both are whole and
 reduce to lowest terms p/q; with `r = numerator / denominator`:
 
 - a non-positive or non-finite number is a distribution;
-- `r < 1` is a share change: a distribution only lowers the parent's price, so
-  the vendor's distribution rows are all above 1, and a ratio below 1 is a
-  reverse split or a consolidation;
+- `r < 1` is a share change. This is an assumption: a distribution lowers the
+  parent's price, so the vendor normally encodes it above 1, and a ratio below 1
+  is a reverse split or a consolidation. Six rows below 1 are known exceptions,
+  because the next filing shows no change in the share count: VTR 2015-08-18,
+  SIAL 2014-09-22, DLR 2015-01-14, OUT 2025-01-17, RGR 2025-10-24 and BCEI
+  2017-05-01. The owner's O4 review decides an exception list for them;
 - `r >= 1` is a share change when any of these holds, and a distribution
   otherwise:
   - (a) `max(p, q) <= 20` (the constant `MAX_SPLIT_TERM`);
@@ -89,11 +92,12 @@ unchanged. Not adjusted for buybacks or issuance until the next filing.
     market_cap[t]  = c[t] * n[t]                      # as-traded price x aligned shares
     dollar_vol[t]  = c[t] * v[t]                      # as traded
 
-The identity `c[t] * n[t] = (vendor split-adjusted close[t]) * (reported
-shares) * F(s)` holds when `F` counts share changes only, so using raw prices
-with split-aligned shares is exactly equal to the vendor-adjusted calculation
-without using any split after `t` (checked in the tests). A distribution is in
-the vendor's adjusted close but not in `n[t]`: the as-traded market cap is the
+The identity `c[t] * n[t] = (close adjusted for share changes only, at t) *
+(reported shares) * F(s)` holds when `F` counts share changes only, so using raw
+prices with split-aligned shares equals that adjusted calculation without using
+any split after `t`. The vendor's own adjusted close also carries the
+distribution factors, so it is not that close: a distribution is in the
+vendor's adjusted close but not in `n[t]`, and the as-traded market cap is the
 one that was true that day.
 
 **Volume.** Stored volume is as traded, so `v[t] / n[t]` compares shares

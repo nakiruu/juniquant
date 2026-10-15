@@ -9,6 +9,7 @@ this package later.
 
 Run: `julia --project=features features/bin/build-universe.jl` (or `bin/preflight.jl`) with
 `QUANT_ROOT`, `QUANT_STATE`, `QUANT_CONFIG` and `QUANT_REGISTRY_PATH` set and `lake-io` built.
+`bin/split-distributions.jl` writes the owner's list of split rows that are not share changes (O4).
 """
 module Features
 

@@ -12,10 +12,10 @@ const MAX_SHARES_AGE = 455
 const MAX_TURNOVER = 0.5
 # The provisional rule of `share_split` (O4: the owner still rules on these numbers). With r = numerator /
 # denominator and p/q its lowest terms, a split row is a share change (a split, a reverse split, a stock
-# dividend) when r < 1 (a distribution only lowers the parent's price, so the vendor's distribution rows are
-# all above 1), or r >= 1 and max(p, q) <= MAX_SPLIT_TERM, or q = 1, or q divides 100 with r <=
-# MAX_PERCENT_RATIO, or r is within NEAR_INT_RTOL (relative) of an integer n, 2 <= n <= MAX_NEAR_INT.
-# Any other row is a distribution.
+# dividend) when r < 1 (an assumption with known exceptions, see `share_split`: a distribution lowers the
+# parent's price, so the vendor normally encodes it above 1), or r >= 1 and max(p, q) <= MAX_SPLIT_TERM,
+# or q = 1, or q divides 100 with r <= MAX_PERCENT_RATIO, or r is within NEAR_INT_RTOL (relative) of an
+# integer n, 2 <= n <= MAX_NEAR_INT. Any other row is a distribution.
 const MAX_SPLIT_TERM = 20
 const MAX_PERCENT_RATIO = 1.5
 const NEAR_INT_RTOL = 1e-4
@@ -67,14 +67,15 @@ end
 
 valid_bar(c, v) = c !== missing && v !== missing && isfinite(c) && c > 0 && v >= 0
 
-# A whole number to within float noise; false for NaN, Inf, zero and negatives.
-whole(x::Float64) = 0 < x < 2.0^53 && abs(x - round(x)) <= 1e-9 * x
+# A whole number to within float noise (relative 1e-12: a double rounds by about 2e-16, and 1.017 * 1000 is
+# 1016.9999999999999); false for NaN, Inf, zero and negatives.
+whole(x::Float64) = 0 < x < 2.0^53 && abs(x - round(x)) <= 1e-12 * x
 
 """
     split_terms(numerator, denominator) -> Union{Nothing,Tuple{Int,Int}}
 
 The ratio of a `splits` row in lowest terms `(p, q)`: both numbers are scaled by 10^k, k = 0..4,
-until both are whole (to a relative 1e-9), then divided by their gcd. `nothing` for a pair still
+until both are whole (to a relative 1e-12), then divided by their gcd. `nothing` for a pair still
 fractional at k = 4 and for a non-positive or non-finite number.
 
 # Example
@@ -116,8 +117,11 @@ fractional split (a spin-off: EBAY 2015-07-20 is 2376/1000). With `r = numerator
 and `(p, q)` its lowest terms ([`split_terms`]):
 
 - a non-positive or non-finite number is a distribution (false): it cannot be a share change;
-- `r < 1` is a share change (true): a distribution only lowers the parent's price, so the vendor's
-  distribution rows are all above 1, and a ratio below 1 is a reverse split or a consolidation;
+- `r < 1` is a share change (true). This is an assumption: a distribution lowers the parent's price,
+  so the vendor normally encodes it above 1, and a ratio below 1 is a reverse split or a
+  consolidation. Six rows below 1 are known exceptions, because the next filing shows no change in
+  the share count: VTR 2015-08-18, SIAL 2014-09-22, DLR 2015-01-14, OUT 2025-01-17, RGR 2025-10-24
+  and BCEI 2017-05-01. The owner's O4 review decides an exception list for them;
 - `r >= 1` is a share change when any of these holds, and a distribution otherwise:
   - (a) `max(p, q) <= MAX_SPLIT_TERM`: small whole terms (4/1, 3/2, 6/5);
   - (b) `q == 1`: an N-for-1 split;

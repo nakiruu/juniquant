@@ -60,6 +60,8 @@ row(u, f, d, prices) = only(r for r in eachindex(u.src) if prices.figi[u.src[r]]
         @test split_terms(1.0563, 1.0) == (10563, 10000)  # scaled by 10^4
         @test split_terms(1.0, 250.0) == (1, 250)
         @test split_terms(1.00001, 1.0) === nothing        # fractional at k = 4
+        @test split_terms(1.017, 1.0) == (1017, 1000)       # 1.017 * 1000 is 1016.9999999999999: float noise (SUM 2022-12-14)
+        @test split_terms(60000.12345, 1.0) === nothing     # 600001234.5 is a fraction, not noise
         @test split_terms(-4.0, 1.0) === nothing && split_terms(NaN, 1.0) === nothing
     end
 
@@ -81,7 +83,9 @@ row(u, f, d, prices) = only(r for r in eachindex(u.src) if prices.figi[u.src[r]]
         @test share_split(4.0, 33.0)           # below 1 is a share change: WLH 2013-05-16, 1-for-8.25
         @test share_split(0.888889, 1.0)       # below 1 needs no terms (fractional at k = 4)
         @test share_split(250.0, 1.0)          # (b) 250-for-1: q is 1
+        @test share_split(2000.0, 1.0)         # (b) alone: over the cap of (a), the 1.5 of (c) and the 1000 of (d)
         @test share_split(20.0, 19.0)          # (a) the cap on the terms
+        @test !share_split(21.0, 10.0)         # (a) one past the cap: PBCT 2007-04-16, 2.1-for-1
         @test share_split(21.0, 20.0)          # 5% stock dividend ((c): q divides 100, r <= 1.5)
         @test share_split(105.0, 100.0)        # 5% written as 105/100
         @test share_split(103.0, 100.0)        # 3% stock dividend
@@ -91,7 +95,7 @@ row(u, f, d, prices) = only(r for r in eachindex(u.src) if prices.figi[u.src[r]]
         @test !share_split(1.63, 1.0)          # VYX 2023-10-17 like
         @test !share_split(41.0, 40.0)         # 2.5%: q = 40 does not divide 100
         @test share_split(1.5, 1.0)            # 3-for-2 written as 1.5/1
-        @test share_split(0.1 + 0.2, 1.0)      # 3/10 through float noise
+        @test share_split(1.1 + 0.2, 1.0)      # 13/10 through the terms and (a), for a ratio of 1 or more
         @test share_split(0.16667, 1.0)        # 1-for-6 written rounded (below 1)
         @test share_split(2.99999, 1.0)        # 3-for-1 written rounded ((d): near an integer)
         @test !share_split(2376.0, 1000.0)     # EBAY 2015-07-20, PayPal
