@@ -10,9 +10,14 @@ const MIN_MCAP_COVERAGE = 0.60
 const MAX_SHARES_AGE = 455
 # A 60-day median dollar volume above this share of the cap means the share count is wrong.
 const MAX_TURNOVER = 0.5
-# A split row is a share change (a split, a reverse split, a stock dividend) when its ratio in lowest
-# terms p/q has max(p, q) at most this, or min(p, q) = 1; any other row is a distribution (O4).
+# The provisional rule of `share_split` (O4: the owner still rules on these numbers). A split row is a
+# share change (a split, a reverse split, a stock dividend) when its ratio in lowest terms p/q has
+# max(p, q) at most MAX_SPLIT_TERM, or min(p, q) = 1, or q dividing 100, or the ratio within
+# UNIT_RATIO_RTOL (relative) of an integer n or of 1/n with 1 < n <= MAX_UNIT_N; any other row is a
+# distribution.
 const MAX_SPLIT_TERM = 20
+const UNIT_RATIO_RTOL = 1e-4
+const MAX_UNIT_N = 1000
 # D12 scope: a foreign private issuer files these annual reports; the reference ETFs are `ETP`.
 const FOREIGN_FORMS = Set(["20-F", "40-F"])
 const OUT_OF_SCOPE_TYPES = Set(["ETP"])
@@ -86,26 +91,59 @@ function split_terms(numerator::Float64, denominator::Float64)
 end
 
 """
+    near_unit_ratio(r, rtol) -> Bool
+
+Whether the positive ratio `r` is within the relative `rtol` of an integer `n` or of `1/n`, for an
+integer `1 < n <= MAX_UNIT_N`: `r >= 1` is tested against `n = round(r)`, `r < 1` against
+`n = round(1 / r)`.
+
+# Example
+```julia
+near_unit_ratio(0.16667, 1e-4)  # true: 1/6 to five places
+```
+"""
+function near_unit_ratio(r::Float64, rtol::Float64)::Bool
+    n = round(r >= 1 ? r : 1 / r)
+    1 < n <= MAX_UNIT_N || return false
+    return r >= 1 ? abs(r - n) <= rtol * n : abs(n * r - 1) <= rtol
+end
+
+"""
     share_split(numerator, denominator) -> Bool
 
 Whether a `splits` row changes the share count (a split, a reverse split or a stock dividend)
 rather than distributing another security's shares, which the vendor also records as a
-fractional split (a spin-off: EBAY 2015-07-20 is 2376/1000). It is a share change when the
-[`split_terms`] `(p, q)` have `max(p, q)` at most [`MAX_SPLIT_TERM`] or `min(p, q) == 1`. A pair
-with no terms (still fractional at k = 4, or a non-positive or non-finite number) is a
-distribution: it cannot be a share change. Only a share change scales the share count
-([`universe_rows`]); every split row still adjusts prices (`FEATURES.md` §0).
+fractional split (a spin-off: EBAY 2015-07-20 is 2376/1000). With `(p, q)` the ratio in lowest
+terms ([`split_terms`]) and `r = numerator / denominator`, it is a share change when any of
+these holds:
+
+1. `max(p, q) <= MAX_SPLIT_TERM`: small whole terms (4/1, 3/2, 6/5);
+2. `min(p, q) == 1`: a 1-for-250 reverse split, a 250-for-1 split;
+3. `q` divides 100: a whole-percentage ratio (21/20 is 5%, 51/50 is 2%, 26/25 is 4%, 103/100 is 3%);
+4. `r` is within [`UNIT_RATIO_RTOL`] relative of an integer `n` or of `1/n`, `1 < n <= MAX_UNIT_N`
+   ([`near_unit_ratio`]): a rounded repeating decimal (0.16667 is 1-for-6).
+
+Anything else is a distribution, as is a non-positive or non-finite number: it cannot be a share
+change. Arms 1 to 3 need terms, and a pair still fractional at k = 4 has none. Only a share change
+scales the share count ([`universe_rows`]); every split row still adjusts prices (`FEATURES.md`
+§0). The rule is provisional: the owner still rules on the thresholds (decision O4).
 
 # Example
 ```julia
 share_split(4.0, 1.0)        # true: a 4-for-1 split
-share_split(1.5, 1.0)        # true: 3-for-2
+share_split(21.0, 20.0)      # true: a 5% stock dividend
+share_split(0.16667, 1.0)    # true: 1-for-6 written rounded
 share_split(2376.0, 1000.0)  # false: EBAY's PayPal spin-off
 ```
 """
 function share_split(numerator::Float64, denominator::Float64)::Bool
+    (isfinite(numerator) && isfinite(denominator) && numerator > 0 && denominator > 0) || return false
     pq = split_terms(numerator, denominator)
-    return pq !== nothing && (maximum(pq) <= MAX_SPLIT_TERM || minimum(pq) == 1)
+    if pq !== nothing  # arms 1 to 3
+        p, q = pq
+        (max(p, q) <= MAX_SPLIT_TERM || min(p, q) == 1 || 100 % q == 0) && return true
+    end
+    return near_unit_ratio(numerator / denominator, UNIT_RATIO_RTOL)  # arm 4
 end
 
 """

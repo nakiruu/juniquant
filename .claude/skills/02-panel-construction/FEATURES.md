@@ -28,13 +28,22 @@ fractional split rows (EBAY 2015-07-20 is 2376/1000, BAX 2015-07-01 is
 them, the vendor's own numbers. Only a **share change** (a split, a reverse
 split or a stock dividend) changes the shares of the company; a **distribution**
 does not. `share_split(numerator, denominator)` (`features/src/universe.jl`)
-tells them apart: scale both numbers by 10^k, k = 0..4, until both are whole,
-reduce to lowest terms p/q, and call the row a share change when
-`max(p, q) <= 20` or `min(p, q) = 1` (the cap is the constant `MAX_SPLIT_TERM`,
-owner decision O4). A pair still fractional at k = 4 is a distribution, and so
-is a non-positive or non-finite number. Rows with `20 < max(p, q) <= 100` are
-the borderline ones the owner reviews. `rho_sh(a, b]` is `rho(a, b]` over share
-changes only.
+tells them apart. Scale both numbers by 10^k, k = 0..4, until both are whole and
+reduce to lowest terms p/q; with `r = numerator / denominator`, a row is a share
+change when any of these holds:
+
+1. `max(p, q) <= 20` (the constant `MAX_SPLIT_TERM`);
+2. `min(p, q) = 1`;
+3. `q` divides 100, a whole-percentage ratio (21/20 is a 5% stock dividend,
+   51/50 is 2%, 26/25 is 4%, 103/100 is 3%);
+4. `r` is within 1e-4 relative of an integer `n` or of `1/n`, `1 < n <= 1000`,
+   a rounded repeating decimal (0.16667 is 1-for-6; 959692/319897 is 3-for-1).
+
+Anything else is a distribution, and so is a non-positive or non-finite number.
+The rule is provisional: owner decision O4 still rules on the thresholds. The
+borderline rows the owner reviews are the distributions with
+`20 < max(p, q) <= 100` and those within 1e-3 relative of `n` or `1/n`.
+`rho_sh(a, b]` is `rho(a, b]` over share changes only.
 
 **Total-return index `tri[t]`** (the "adjusted series"; split- and
 dividend-adjusted, forward-chained so that it uses only events up to `t`):

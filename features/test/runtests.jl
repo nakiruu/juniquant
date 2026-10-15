@@ -2,7 +2,7 @@
 # eligibility precedence, the snapshot join, point-in-time truncation and coverage statuses.
 using Features
 using Features: percentile_by_date, MIN_HISTORY, edgar_coverage, unresolved_row, write_unresolved,
-    broad_universe_caveat, split_terms
+    broad_universe_caveat, split_terms, near_unit_ratio
 using Dates
 using SHA: sha256
 using Test
@@ -63,19 +63,37 @@ row(u, f, d, prices) = only(r for r in eachindex(u.src) if prices.figi[u.src[r]]
         @test split_terms(-4.0, 1.0) === nothing && split_terms(NaN, 1.0) === nothing
     end
 
+    @testset "near_unit_ratio" begin
+        @test near_unit_ratio(0.16667, 1e-4) && near_unit_ratio(2.99999, 1e-4)  # 1/6 and 3, rounded
+        @test near_unit_ratio(2.0001, 1e-4) && !near_unit_ratio(2.0005, 1e-4)
+        @test near_unit_ratio(2.0019, 1e-3) && !near_unit_ratio(2.0019, 1e-4)
+        @test !near_unit_ratio(1.00001, 1e-4) && !near_unit_ratio(0.99999, 1e-4)  # n = 1 is no split
+        @test near_unit_ratio(1000.0, 1e-4) && !near_unit_ratio(1001.0, 1e-4)     # n stops at 1000
+        @test near_unit_ratio(0.001, 1e-4) && !near_unit_ratio(0.00099, 1e-4)
+        @test !near_unit_ratio(2.376, 1e-3) && !near_unit_ratio(1.841, 1e-3)
+    end
+
     @testset "share_split" begin
         @test share_split(4.0, 1.0)            # 4-for-1
         @test share_split(1.0, 8.0)            # 1-for-8
+        @test share_split(1.0, 6.0)            # 1-for-6
         @test share_split(1.0, 250.0)          # 1-for-250
-        @test share_split(20.0, 19.0)          # the cap itself
-        @test !share_split(21.0, 20.0)         # 5% stock dividend: 21 is over the cap of 20, a borderline row (O4)
+        @test share_split(20.0, 19.0)          # arm 1: the cap on the terms
+        @test share_split(21.0, 20.0)          # 5% stock dividend (arm 3: q divides 100)
+        @test share_split(103.0, 100.0)        # 3% stock dividend
+        @test !share_split(41.0, 40.0)         # 2.5%: q = 40 does not divide 100
         @test share_split(1.5, 1.0)            # 3-for-2 written as 1.5/1
         @test share_split(0.1 + 0.2, 1.0)      # 3/10 through float noise
+        @test share_split(0.16667, 1.0)        # 1-for-6 written rounded (arm 4)
+        @test share_split(2.99999, 1.0)        # 3-for-1 written rounded
         @test !share_split(2376.0, 1000.0)     # EBAY 2015-07-20, PayPal
         @test !share_split(1841.0, 1000.0)     # BAX 2015-07-01, Baxalta
         @test !share_split(1.0563, 1.0)
-        @test !share_split(1.00001, 1.0)       # still fractional at k = 4
+        @test !share_split(2002.0, 1000.0)     # 2.002 is 0.1% from 2: not within 1e-4
+        @test !share_split(1001.00001, 1.0)    # within 1e-4 of 1001, but n stops at 1000
+        @test !share_split(1.00001, 1.0)       # still fractional at k = 4, and n = 1
         @test !share_split(0.0, 1.0) && !share_split(-4.0, 1.0) && !share_split(4.0, 0.0)
+        @test !share_split(-4.0, -1.0)         # a ratio of 4, but neither number is positive
         @test !share_split(NaN, 1.0) && !share_split(4.0, Inf)
     end
 
@@ -119,6 +137,9 @@ row(u, f, d, prices) = only(r for r in eachindex(u.src) if prices.figi[u.src[r]]
         v = universe_rows(p, m, f, s, T)
         @test v.market_cap[row(v, "E", T[2], p)] == 66.29 * 1000
         @test v.market_cap[row(v, "E", T[3], p)] == 28.57 * 1000  # the count is not 2.376 times larger
+        d = (s..., numerator = [21.0], denominator = [20.0], ratio = [1.05])  # a 5% stock dividend does scale it
+        w = universe_rows(p, m, f, d, T)
+        @test w.market_cap[row(w, "E", T[3], p)] == 28.57 * 1000 * 1.05
     end
 
     holdings = (etf = ["IWF", "IWP", "IWP", "IWP", "IWP"], figi = S["A", "A", "C", "E", missing],
