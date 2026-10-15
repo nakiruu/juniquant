@@ -587,6 +587,80 @@ availability and format), or accepting a later first universe date.
 
 ---
 
+## Nasdaq Trader
+
+**Source:** the two symbol directories of Nasdaq Trader, one line per symbol: `nasdaqlisted.txt`
+(the Nasdaq listings) and `otherlisted.txt` (the NYSE, NYSE American, NYSE Arca, Cboe BZX and IEX
+listings, and more, see the exchange codes below). Each URL serves **the latest file only**, so a
+point-in-time list of what is listed exists only from the first day it is archived (DECISIONS
+D13), and every day missed is lost. `quant-ingest listings archive` (W9) lands both files raw,
+once a day, and parses nothing. The parse into `listings` (`13-parquet-lake` #35) is a later
+replay of the raw files; the history before the first archived day is reconstructed from EDGAR
+and labelled as such.
+
+**URLs (verified 2026-10-14):**
+
+    https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt
+    https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt
+
+A plain GET with `User-Agent: juniquant quant-ingest`, no key and no cookie, answers 200
+`text/plain` with an `ETag` and a `Last-Modified` (neither is used: two files a day).
+
+**Format (verified 2026-10-14, the files created at 18:01 ET):** `|`-delimited ASCII, CRLF after
+every line, the last one included. The first line is the header, then one line per symbol (8
+fields, no blank line, no symbol twice in a file, none in both files), then the trailer
+`File Creation Time: MMDDYYYYHH:MM` followed by `|` fillers (7 in `nasdaqlisted`, 6 in
+`otherlisted`):
+
+    nasdaqlisted: Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares
+    otherlisted:  ACT Symbol|Security Name|Exchange|CQS Symbol|ETF|Round Lot Size|Test Issue|NASDAQ Symbol
+
+- **The stamp is Eastern time** (verified): the same response had `Last-Modified` 22:01:25 GMT and
+  the trailer said 18:01. Both files carried the same stamp. `listings.date` is the ET date of
+  the stamp, not of the fetch.
+- **Size on 2026-10-14:** `nasdaqlisted` 5,629 symbols (349,417 bytes), `otherlisted` 7,658
+  (542,379 bytes), about 13,300 lines a day. `13-parquet-lake` #35 estimates "about 8,000"; fix
+  the estimate when the parse lands.
+- **`nasdaqlisted` codes:** Market Category `G` 2,514, `S` 1,671, `Q` 1,444; Test Issue `Y` 8;
+  Financial Status `N` 5,289, `D` 313, `E` 21, `H` 6; Round Lot Size 100, 40 or 10; ETF `Y` 1,296;
+  NextShares all `N`.
+- **`otherlisted` codes:** Exchange `N` 2,907, `P` 2,750, `Z` 1,662, `A` 314, `F` 21, `V` 3,
+  `M` 1; ETF `Y` 4,475; Test Issue `Y` 29; Round Lot Size 100, 40, 10 or 1. **`F` and `M` are
+  not among the five codes #35 was specified for** (`A` NYSE American, `N` NYSE, `P` NYSE Arca,
+  `Z` Cboe BZX, `V` IEX, from Nasdaq's definitions: verify). `F` carries real listings (`DDS`, an ETF) beside
+  `ZZZTX|TXSE Test Stk 5`; `M` only `MTEST|NYSE Texas, Inc. TEST`. Read as the Texas Stock
+  Exchange and NYSE Texas: **verify** before the parse maps them, and let it count an unknown
+  code in `data_quality` instead of failing.
+- **Round lots follow the price tiers** (`AAPL` 40, `ASML` 10, `IBM` 100): `Round Lot Size` is a
+  fact of the day, not a constant.
+- **Symbols:** `nasdaqlisted` is A-Z, 1 to 5 letters, plus one test symbol with a dot (`ZXYZ.A`).
+  In `otherlisted` the ACT symbol uses `.` for a class, unit or warrant (`BRK.B`, `AAC.U`; 168
+  symbols) and `$` for a preferred series (`ABR$D`; 377), where the CQS symbol writes `ABRpD` and
+  the NASDAQ symbol `ABR-D`. Test issues are in both files (37).
+
+**Cadence.** Once a day, after the files are regenerated. One observation so far: a Wednesday
+file created at 18:01 ET; a fetch earlier in the day is expected to get the day before's file.
+**Verify** from the stamps of the first weeks that the files are regenerated every business day
+at about the same time, and that a weekend or holiday fetch returns the last business day's file
+with its old stamp.
+Such a chunk is a copy of the day before; the parse takes the date from the stamp, never from the
+chunk id.
+
+**Landing and chunks.** Manifest source `nasdaqtrader` (`data_quality.source` `NasdaqTrader`),
+entity `nasdaqlisted` or `otherlisted`, chunk `latest-<ET date of the run>`, extension `txt`,
+dataset `listings` (`BACKFILL.md` §4). A good file stays `fetched`: nothing is staged or
+compacted, and G1 counts the source among the chunks kept raw on purpose.
+
+**Check before a file counts** (`listings::check`): the first line is the header above, and the
+last non-empty line is the trailer with a readable `MMDDYYYYHH:MM`. A maintenance page comes with
+HTTP 200 and lands as data, so a body that fails goes back to `failed` (HTTP 200) with a FAIL row
+in `data_quality`, the other file is still tried, and the run exits non-zero. The next good file
+of that kind closes the failed day (`superseded by latest-<day>`), which G1 accepts.
+
+**Rate limit:** `SKILL.md` §5.
+
+---
+
 ## Identifiers
 
 The security key is the **US composite FIGI**, the issuer code the **CIK**

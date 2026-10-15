@@ -7,6 +7,7 @@
 //! quant-ingest eodhd backfill [--codes A,B] [--limit N] [--offline DATE]   W5, BACKFILL.md §5.1
 //! quant-ingest identity [--codes A,B] [--quarters 2008q1-2008q4] [--offline DATE]   J4a, ADR 0001
 //! quant-ingest ishares snapshot                            W8, today's IWF/IWP holdings
+//! quant-ingest listings archive                            W9, today's Nasdaq Trader symbol directories, raw
 //! quant-ingest edgar fetch                              J2, BACKFILL.md §5.2
 //! quant-ingest edgar fundamentals                       J7, from the landed zips
 //! quant-ingest edgar events                             J6, filing_events + delistings from the zip
@@ -46,6 +47,7 @@ fn main() -> ExitCode {
         ["eodhd", "backfill", rest @ ..] => backfill(rest),
         ["identity", rest @ ..] => identity(rest),
         ["ishares", "snapshot"] => ishares_snapshot(),
+        ["listings", "archive"] => listings_archive(),
         ["edgar", "fetch"] => edgar_fetch(),
         ["edgar", "fundamentals"] => edgar_fundamentals(),
         ["edgar", "events"] => edgar_events(),
@@ -56,7 +58,7 @@ fn main() -> ExitCode {
         ["gates", rest @ ..] => gates(rest),
         _ => {
             eprintln!(
-                "usage: quant-ingest probe <p1..p6|y1..y4|s1>\n       quant-ingest eodhd backfill [--codes A,B] [--limit N] [--offline DATE]\n       quant-ingest identity [--codes A,B] [--quarters 2008q1-2008q4] [--offline DATE]\n       quant-ingest ishares snapshot\n       quant-ingest macro backfill|daily\n       quant-ingest edgar fetch|fundamentals|events|sic|delistings|daily\n       {GATES_USAGE}"
+                "usage: quant-ingest probe <p1..p6|y1..y4|s1>\n       quant-ingest eodhd backfill [--codes A,B] [--limit N] [--offline DATE]\n       quant-ingest identity [--codes A,B] [--quarters 2008q1-2008q4] [--offline DATE]\n       quant-ingest ishares snapshot\n       quant-ingest listings archive\n       quant-ingest macro backfill|daily\n       quant-ingest edgar fetch|fundamentals|events|sic|delistings|daily\n       {GATES_USAGE}"
             );
             return ExitCode::from(2);
         }
@@ -524,7 +526,9 @@ fn ishares_snapshot() -> Result<(), String> {
         let snap = match ishares::parse(&body) {
             Ok(snap) => snap,
             Err(why) => {
-                ishares_unparsed(&manifest, &quality, key, &why).map_err(|e| e.to_string())?;
+                let (label, dataset) = (SourceSpec::ISHARES.label, "etf_holdings");
+                reject_body(&manifest, &quality, label, dataset, key, &why)
+                    .map_err(|e| e.to_string())?;
                 failed.push(format!("{etf}: {why}"));
                 continue;
             }
@@ -575,24 +579,131 @@ fn ishares_snapshot() -> Result<(), String> {
     }
 }
 
-/// `ishares::parse` rejected a body the fetcher landed as data (any non-empty 200 is), an HTML
-/// page say. The chunk goes back to `failed`, so a re-run fetches it again and G5 never reads the
-/// body, and `data_quality` gets a FAIL row in place of the fetcher's OK row.
+/// W9: land today's Nasdaq Trader symbol directories raw, once a day (`listings::FILES`).
+///
+/// Nothing is parsed, staged or compacted: the parse into `listings` runs later from the raw
+/// files, and G1 counts a `fetched` chunk of this source as kept raw on purpose. Both files are
+/// tried. A file that is not fetched or fails `listings::check` (an HTML page, a download cut
+/// short) is reported at the end as an error, after the other file is landed; a good file closes
+/// that file's earlier failed days (`Manifest::supersede_failed`). A fatal fetch error (a
+/// refusal, a disk error) stops the source, so the file after it is not tried, but `data_quality`
+/// is still written.
+fn listings_archive() -> Result<(), String> {
+    let Setup {
+        paths,
+        lake,
+        manifest,
+        today,
+        quality,
+        ..
+    } = setup("listings")?;
+    let fetcher = Fetcher::new(
+        SourceSpec::NASDAQTRADER,
+        "juniquant quant-ingest",
+        manifest.clone(),
+        paths.raw.clone(),
+        quality.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let chunk = format!("latest-{today}");
+    let failed = rt.block_on(archive_listings(
+        &fetcher,
+        &manifest,
+        &quality,
+        &chunk,
+        &ingest::listings::FILES,
+    ))?;
+    quality.write(&lake).map_err(|e| e.to_string())?;
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("listings: not archived: {}", failed.join("; ")))
+    }
+}
+
+/// The loop of [`listings_archive`] over `files` (`(kind, url)`), so that a test can serve them:
+/// one message per file that is not archived. `Err` only for a manifest or disk error.
+async fn archive_listings(
+    fetcher: &Fetcher,
+    manifest: &Manifest,
+    quality: &QualityLog,
+    chunk: &str,
+    files: &[(&str, &str)],
+) -> Result<Vec<String>, String> {
+    const DATASET: &str = "listings";
+    let mut failed = Vec::new();
+    for &(kind, url) in files {
+        let r = ingest::infra::fetch::Request {
+            entity: kind,
+            chunk,
+            url,
+            ext: "txt",
+            cost: 1,
+            dataset: DATASET,
+            empty_is_gone: false,
+        };
+        if let Err(e) = fetcher.fetch(&r).await {
+            // Fatal (a refusal, a disk error): the source stops, so otherlisted is not tried
+            // after nasdaqlisted. The FAIL row is in the log for the caller to write.
+            failed.push(format!("{kind}: {e}"));
+            break;
+        }
+        let key = (fetcher.spec.id, kind, chunk);
+        let Some((path, ..)) = manifest.landed(key).map_err(|e| e.to_string())? else {
+            failed.push(format!("{kind}: not fetched (see data_quality)"));
+            continue;
+        };
+        let body =
+            ingest::infra::landing::read(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
+        match ingest::listings::check(kind, &body) {
+            Ok(created) => {
+                // Today's good file closes the earlier days that failed: they are never retried,
+                // and G1 would fail on them from now on.
+                manifest
+                    .supersede_failed(fetcher.spec.id, kind, chunk)
+                    .map_err(|e| e.to_string())?;
+                println!(
+                    "listings: {kind} created {}, {} bytes",
+                    created.format("%Y-%m-%d %H:%M"),
+                    body.len()
+                );
+            }
+            Err(why) => {
+                reject_body(manifest, quality, fetcher.spec.label, DATASET, key, &why)
+                    .map_err(|e| e.to_string())?;
+                failed.push(format!("{kind}: {why}"));
+            }
+        }
+    }
+    Ok(failed)
+}
+
+/// A parser (`ishares::parse`, `listings::check`) rejected a body the fetcher landed as data (any
+/// non-empty 200 is), an HTML page say. The chunk goes back to `failed`, so a re-run fetches it
+/// again and the gates that read bodies skip it (G5 reads `compacted` chunks only, G1 fails on it
+/// until a later good day supersedes it), and `data_quality` gets a FAIL row in place of the
+/// fetcher's OK row.
 ///
 /// # Errors
 ///
 /// SQLite errors.
-fn ishares_unparsed(
+fn reject_body(
     manifest: &Manifest,
     quality: &QualityLog,
+    label: &'static str,
+    dataset: &str,
     key: ingest::infra::manifest::Key<'_>,
     why: &str,
 ) -> Result<(), rusqlite::Error> {
     use ingest::infra::quality::{Level, Row};
     manifest.failed(key, Some(200), why)?;
     quality.replace(Row {
-        source: SourceSpec::ISHARES.label,
-        dataset: "etf_holdings".into(),
+        source: label,
+        dataset: dataset.to_owned(),
         entity: key.1.to_owned(),
         chunk: key.2.to_owned(),
         level: Level::Fail,
@@ -2575,13 +2686,19 @@ fn edgar_daily() -> Result<(), String> {
 mod tests {
     #![allow(clippy::unwrap_used, reason = "test")]
 
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use chrono::{NaiveDate, Utc};
     use ingest::infra::SourceSpec;
+    use ingest::infra::fetch::Fetcher;
     use ingest::infra::landing::Landed;
     use ingest::infra::manifest::{ChunkRow, Manifest, Status};
     use ingest::infra::quality::{Level, QualityLog, Row};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
-    use super::{g5_chunks, ishares_unparsed};
+    use super::{archive_listings, g5_chunks, reject_body};
 
     fn row(source: &str, entity: &str, chunk: &str, status: Status) -> ChunkRow {
         ChunkRow {
@@ -2639,10 +2756,133 @@ mod tests {
         quality.push(dq(Level::Ok, None));
 
         let why = "no 'Fund Holdings as of' line (not a holdings file)";
-        ishares_unparsed(&manifest, &quality, key, why).unwrap();
+        let (label, dataset) = (SourceSpec::ISHARES.label, "etf_holdings");
+        reject_body(&manifest, &quality, label, dataset, key, why).unwrap();
 
         assert_eq!(manifest.status(key).unwrap(), Some(Status::Failed));
         // One FAIL row and no OK: the lake rejects two rows with one key (see `QualityLog::replace`).
         assert_eq!(quality.rows(), [dq(Level::Fail, Some(why))]);
+    }
+
+    const NASDAQ: &str = include_str!("../tests/fixtures/nasdaqlisted.csv");
+    const OTHER: &str = include_str!("../tests/fixtures/otherlisted.csv");
+    const PAGE: &str = "<html><body>Maintenance</body></html>";
+
+    /// Serve `script` (status, body), one response per connection, in order.
+    async fn serve(script: Vec<(u16, &'static str)>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for (status, body) in script {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = sock.read(&mut vec![0; 4096]).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        base
+    }
+
+    /// A Nasdaq Trader fetcher with test-sized waits, and the manifest and log it writes to.
+    fn listings_fetcher(dir: &std::path::Path) -> (Fetcher, Arc<Manifest>, QualityLog) {
+        let manifest = Arc::new(Manifest::open(&dir.join("manifest.db")).unwrap());
+        let quality = QualityLog::new("listings", NaiveDate::from_ymd_opt(2026, 10, 14).unwrap());
+        let spec = SourceSpec {
+            base_backoff: Duration::from_millis(1),
+            rate_limit_backoff: Duration::from_millis(1),
+            rate: 1000.0,
+            ..SourceSpec::NASDAQTRADER
+        };
+        let fetcher = Fetcher::new(
+            spec,
+            "test",
+            manifest.clone(),
+            dir.join("raw"),
+            quality.clone(),
+        )
+        .unwrap();
+        (fetcher, manifest, quality)
+    }
+
+    #[tokio::test]
+    async fn a_rejected_listing_fails_its_chunk_and_a_later_good_day_heals_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fetcher, manifest, quality) = listings_fetcher(dir.path());
+        // Day 1: a maintenance page in place of otherlisted. Day 2: both files are good.
+        let script = vec![(200, NASDAQ), (200, PAGE), (200, NASDAQ), (200, OTHER)];
+        let base = serve(script).await;
+        let (n, o) = (format!("{base}/n"), format!("{base}/o"));
+        let files = [("nasdaqlisted", n.as_str()), ("otherlisted", o.as_str())];
+        let (d14, d15) = ("latest-2026-10-14", "latest-2026-10-15");
+        let status = |kind: &str, chunk: &str| manifest.status(("nasdaqtrader", kind, chunk));
+
+        let failed = archive_listings(&fetcher, &manifest, &quality, d14, &files).await;
+        let failed = failed.unwrap();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(
+            failed.iter().all(|f| f.starts_with("otherlisted: ")),
+            "{failed:?}"
+        );
+        // The good file stays `fetched` (kept raw); the bad one goes back to `failed`.
+        assert_eq!(status("nasdaqlisted", d14).unwrap(), Some(Status::Fetched));
+        assert_eq!(status("otherlisted", d14).unwrap(), Some(Status::Failed));
+        // One row per chunk: the FAIL replaced the fetch's OK row (the lake rejects a repeated key).
+        let rows = quality.rows();
+        let seen: Vec<_> = rows.iter().map(|r| (r.entity.as_str(), r.level)).collect();
+        assert_eq!(
+            seen,
+            [("nasdaqlisted", Level::Ok), ("otherlisted", Level::Fail)]
+        );
+        assert!(
+            rows.iter()
+                .all(|r| r.source == "NasdaqTrader" && r.dataset == "listings")
+        );
+
+        // The next day's good file closes the failed day, which is never retried.
+        let failed = archive_listings(&fetcher, &manifest, &quality, d15, &files).await;
+        assert_eq!(failed.unwrap(), Vec::<String>::new());
+        assert_eq!(status("otherlisted", d14).unwrap(), Some(Status::Gone));
+        assert_eq!(status("otherlisted", d15).unwrap(), Some(Status::Fetched));
+        assert_eq!(status("nasdaqlisted", d14).unwrap(), Some(Status::Fetched));
+
+        // A re-run of a day that is done sends no request (the script is spent) and changes
+        // nothing: a request would fail, and leave a FAIL row and a `failed` chunk.
+        let logged = quality.rows().len();
+        let failed = archive_listings(&fetcher, &manifest, &quality, d15, &files).await;
+        assert_eq!(failed.unwrap(), Vec::<String>::new());
+        assert_eq!(quality.rows().len(), logged);
+        assert_eq!(status("otherlisted", d15).unwrap(), Some(Status::Fetched));
+    }
+
+    #[tokio::test]
+    async fn a_refusal_stops_the_source_and_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fetcher, manifest, quality) = listings_fetcher(dir.path());
+        // Only the first request is answered: a second would find nobody listening.
+        let base = serve(vec![(403, "")]).await;
+        let (n, o) = (format!("{base}/n"), format!("{base}/o"));
+        let files = [("nasdaqlisted", n.as_str()), ("otherlisted", o.as_str())];
+        let day = "latest-2026-10-14";
+
+        let failed = archive_listings(&fetcher, &manifest, &quality, day, &files).await;
+        let failed = failed.unwrap();
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(
+            failed.iter().all(|f| f.starts_with("nasdaqlisted: ")),
+            "{failed:?}"
+        );
+        let status = |kind: &str| manifest.status(("nasdaqtrader", kind, day)).unwrap();
+        assert_eq!(status("nasdaqlisted"), Some(Status::Failed));
+        assert_eq!(status("otherlisted"), None, "not tried after a refusal");
+        // The refusal's FAIL row is kept for the caller to write.
+        let seen: Vec<_> = quality
+            .rows()
+            .iter()
+            .map(|r| (r.entity.clone(), r.level))
+            .collect();
+        assert_eq!(seen, [("nasdaqlisted".to_owned(), Level::Fail)]);
     }
 }

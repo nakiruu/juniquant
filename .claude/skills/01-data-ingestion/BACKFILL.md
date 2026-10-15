@@ -55,7 +55,7 @@ bytes, so a parser bug is fixed and replayed, never "re-fetched and hoped".
     $QUANT_ROOT/raw/{source}/{entity}/{chunk}/{fetched_at_utc}__{sha8}.{ext}.meta.json
 
 - `source`: `eodhd`, `yahoo_chart` (secondary, if registered), `sec_bulk`, `sec_api`, `fred_alfred`, `ishares`,
-  `sec_tickers`.
+  `nasdaqtrader`, `sec_tickers`.
 - `fetched_at_utc`: compact UTC timestamp `20261011T143502Z`.
 - `sha8`: first 8 hex characters of the SHA-256 of the **uncompressed** body.
   The full SHA-256 is in the sidecar and the manifest.
@@ -117,6 +117,7 @@ the next run). A permanent "no data" answer (EODHD `[]`, Yahoo `Not Found`) goes
 | `sec_api` | `CIK##########` | `submissions-YYYY-MM-DD` / `facts-YYYY-MM-DD` |
 | `fred_alfred` | series id | `vintagedates-YYYY-MM-DD`, `all_vintages-FIRST-LAST[-open][-oN]` (fetch), `all_vintages` (stage) |
 | `ishares` | `IWF` / `IWP` | `asof=YYYYMMDD` |
+| `nasdaqtrader` | `nasdaqlisted` / `otherlisted` | `latest-YYYY-MM-DD` (the ET date of the run) |
 | `sec_tickers` | `company_tickers` / `company_tickers_exchange` / `cik_lookup` | `YYYY-MM-DD` |
 
 **Idempotent per-chunk steps** (each step is atomic and skippable):

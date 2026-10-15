@@ -171,4 +171,18 @@ impl SourceSpec {
         daily_cap: None,
         timeout: Duration::from_secs(30),
     };
+    /// Nasdaq Trader symbol directories (`nasdaqlisted.txt`, `otherlisted.txt`): two static
+    /// files a day, paced and backed off like iShares, with one more attempt.
+    pub const NASDAQTRADER: Self = Self {
+        id: "nasdaqtrader",
+        label: "NasdaqTrader",
+        burst: 2.0,
+        rate: 0.2,
+        concurrency: 1,
+        base_backoff: Duration::from_secs(5),
+        max_attempts: 3,
+        rate_limit_backoff: Duration::from_secs(300),
+        daily_cap: None,
+        timeout: Duration::from_secs(30),
+    };
 }

@@ -129,6 +129,7 @@ halve the refill rate for 10 minutes.
 | SEC EDGAR | 10 | 5 requests / s | 4 | SEC fair-access maximum is 10 requests/s (verify); half of it for margin |
 | FRED / ALFRED | 20 | 1 request / s | 2 | Documented limit 120 requests/min (verify); half of it |
 | iShares | 2 | 1 request / 5 s | 1 | Polite scraping of a public web endpoint; no published limit |
+| Nasdaq Trader | 2 | 1 request / 5 s | 1 | Two static public files, once a day; no published limit, so the iShares pacing |
 
 Bulk downloads (`submissions.zip`, `companyfacts.zip`) count as one request
 each and are streamed with resumable `Range` requests.
