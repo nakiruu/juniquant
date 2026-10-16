@@ -359,7 +359,10 @@ Rows are built per accession of form `10-K`, `10-Q`, `10-K/A`, `10-Q/A`
    component's or a shell's year less another tag's nine months, a recast
    year less the original nine months) is not derived, so that TTM is null;
    a positive one is kept, with any difference of basis between its two
-   figures. Component values are "known at this
+   figures. A successor filer's TTM (a security whose filer changed CIK, a
+   `cik` spell in `security_spells`) also reads its predecessor filer's facts
+   filed up to the predecessor's spell end; the row's own values stay the
+   successor's. Component values are "known at this
    `filing_date`" (restated values filed before this filing replace the
    original, later restatements do not exist yet). This is the one place
    period arithmetic on `period_end` is allowed (below).

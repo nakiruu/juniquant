@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::rc::Rc;
 
 pub mod events;
 pub mod facts;
@@ -239,9 +240,108 @@ pub fn filer_sic(
     }))
 }
 
+/// The facts of one filer from the companyfacts zip, empty when the zip has no such CIK.
+///
+/// # Errors
+///
+/// [`BuildError`]: an entry that cannot be read or is not JSON.
+pub fn filer_facts(
+    facts_zip: &mut zip::ZipArchive<std::fs::File>,
+    cik: &str,
+) -> Result<facts::Facts, BuildError> {
+    Ok(json(facts_zip, &format!("CIK{cik}.json"))?
+        .map(|v| facts::parse_facts(&v))
+        .unwrap_or_default())
+}
+
+/// Figi -> the predecessor filers of the security (its `cik` spells in `by_cik`), as
+/// `(10-digit CIK, spell end)`.
+#[must_use]
+pub fn spells(by_cik: &BTreeMap<String, Vec<Security>>) -> BTreeMap<&str, Vec<(&str, NaiveDate)>> {
+    let mut out: BTreeMap<&str, Vec<(&str, NaiveDate)>> = BTreeMap::new();
+    for (cik, secs) in by_cik {
+        for s in secs {
+            if let Some(to) = s.valid_to {
+                out.entry(&s.figi).or_default().push((cik, to));
+            }
+        }
+    }
+    out
+}
+
+/// A security and a filer's rows for it, shared by the securities that read the same facts.
+pub type SecRows<'a> = (&'a Security, Rc<Vec<facts::Row>>);
+
+/// Each security of `secs` with the rows of filer `cik` for it (before the [`Security::owns`]
+/// cut), in the order of `secs`, and the filer's dropped filings. A row's own values come from
+/// `own`, the filer's facts. Its TTMs also read the facts of the security's predecessor filers
+/// ([`spells`]) whose spell ends before the filer's own (all of them, for its current filer),
+/// each cut at its spell's end: filed later, they describe another entity. Securities with the
+/// same predecessors share one computation; `load` gives a predecessor's facts.
+///
+/// # Errors
+///
+/// [`BuildError`] from `load`.
+pub fn filer_rows<'a>(
+    spells: &BTreeMap<&str, Vec<(&str, NaiveDate)>>,
+    cik: &str,
+    secs: &'a [Security],
+    filings: &[facts::Filing],
+    own: &facts::Facts,
+    today: NaiveDate,
+    load: &mut dyn FnMut(&str) -> Result<facts::Facts, BuildError>,
+) -> Result<(Vec<SecRows<'a>>, facts::Dropped), BuildError> {
+    let mut memo: BTreeMap<Vec<(&str, NaiveDate)>, Rc<Vec<facts::Row>>> = BTreeMap::new();
+    let (mut out, mut dropped) = (Vec::with_capacity(secs.len()), None);
+    for s in secs {
+        let mut preds: Vec<(&str, NaiveDate)> = spells
+            .get(s.figi.as_str())
+            .into_iter()
+            .flatten()
+            .filter(|&&(c, to)| c != cik && s.valid_to.is_none_or(|v| to < v))
+            .copied()
+            .collect();
+        preds.sort_by_key(|&(c, to)| (to, c));
+        if let Some(rows) = memo.get(&preds) {
+            out.push((s, Rc::clone(rows)));
+            continue;
+        }
+        let mut before = facts::Facts::new();
+        for &(c, to) in &preds {
+            let mut p = load(c)?;
+            p.values_mut().for_each(|v| v.retain(|f| f.filed <= to));
+            before = facts::union(&before, &p);
+        }
+        let (rows, d) = if preds.is_empty() {
+            facts::rows(filings, own, own, today)
+        } else {
+            facts::rows(filings, own, &facts::union(&before, own), today)
+        };
+        // The same for every set: a row's existence and values come from `own` alone.
+        dropped.get_or_insert(d);
+        let rows = Rc::new(rows);
+        memo.insert(preds, Rc::clone(&rows));
+        out.push((s, rows));
+    }
+    Ok((out, dropped.unwrap_or_default()))
+}
+
+/// The output rows of filer `cik`: each security's rows that it owns ([`Security::owns`]), filed
+/// on or after `from`.
+fn owned<'a>(cik: &'a str, per_sec: &[SecRows<'a>], from: NaiveDate) -> Vec<Out<'a>> {
+    per_sec
+        .iter()
+        .flat_map(|(s, rows)| {
+            rows.iter()
+                .filter(|r| r.filing_date >= from && s.owns(r.filing_date))
+                .map(|r| (cik, *s, r.clone()))
+        })
+        .collect()
+}
+
 /// J7: the `fundamentals` rows of every CIK in `by_cik` (10-digit CIK -> its securities; a
 /// predecessor filer's rows only up to its spell's end, [`Security::owns`]), from the two
-/// landed zips. Pure in the zips, the map and `today`.
+/// landed zips ([`filer_rows`]). Pure in the zips, the map and `today`.
 ///
 /// # Errors
 ///
@@ -253,6 +353,7 @@ pub fn build(
     today: NaiveDate,
 ) -> Result<Built, BuildError> {
     let xbrl = NaiveDate::from_ymd_opt(2011, 7, 1).unwrap_or_default();
+    let spells = spells(by_cik);
     let mut out: Vec<Out<'_>> = Vec::new();
     let (mut no_submissions, mut no_rows, mut with_rows) = (Vec::new(), Vec::new(), 0);
     let mut dropped = facts::Dropped::default();
@@ -262,14 +363,14 @@ pub fn build(
             continue;
         };
         let filings = all_filings(subs, &main)?;
-        let parsed = json(facts_zip, &format!("CIK{cik}.json"))?
-            .map(|v| facts::parse_facts(&v))
-            .unwrap_or_default();
-        let (rows, d) = facts::rows(&filings, &parsed, today);
+        let parsed = filer_facts(facts_zip, cik)?;
+        let (per_sec, d) = filer_rows(&spells, cik, secs, &filings, &parsed, today, &mut |c| {
+            filer_facts(facts_zip, c)
+        })?;
         dropped.no_period += d.no_period;
         dropped.future += d.future;
         dropped.no_facts += d.no_facts;
-        if rows.is_empty() {
+        if per_sec.iter().all(|(_, rows)| rows.is_empty()) {
             if filings
                 .iter()
                 .any(|f| f.filing_date >= xbrl && matches!(f.form.as_str(), "10-K" | "10-Q"))
@@ -279,13 +380,7 @@ pub fn build(
             continue;
         }
         with_rows += 1;
-        for s in secs {
-            out.extend(
-                rows.iter()
-                    .filter(|r| s.owns(r.filing_date))
-                    .map(|r| (cik.as_str(), s, r.clone())),
-            );
-        }
+        out.extend(owned(cik, &per_sec, NaiveDate::MIN));
     }
     Ok(Built {
         batch: batch(&out)?,
@@ -422,26 +517,18 @@ fn batch(rows: &[Out<'_>]) -> Result<arrow::array::RecordBatch, arrow::error::Ar
     arrow::array::RecordBatch::try_new(Arc::new(schema), cols)
 }
 
-/// The `fundamentals` rows of one filer, one copy per security (a predecessor filer's up to
-/// its spell's end, [`Security::owns`]).
+/// The `fundamentals` rows of one filer filed on or after `from`, each security's from
+/// [`filer_rows`] (a predecessor filer's up to its spell's end, [`Security::owns`]).
 ///
 /// # Errors
 ///
 /// Arrow errors (a bug).
 pub fn filer_batch(
     cik: &str,
-    secs: &[Security],
-    rows: &[facts::Row],
+    per_sec: &[SecRows<'_>],
+    from: NaiveDate,
 ) -> Result<arrow::array::RecordBatch, arrow::error::ArrowError> {
-    let out: Vec<Out<'_>> = secs
-        .iter()
-        .flat_map(|s| {
-            rows.iter()
-                .filter(|r| s.owns(r.filing_date))
-                .map(move |r| (cik, s, r.clone()))
-        })
-        .collect();
-    batch(&out)
+    batch(&owned(cik, per_sec, from))
 }
 
 /// The EDGAR daily form index of `d` (every filing disseminated that day).
@@ -530,6 +617,190 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, reason = "test")]
 
     use super::*;
+
+    fn day(s: &str) -> NaiveDate {
+        NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    /// A `Revenues` fact over `(start, end)`, in the accession `a-<filed>`.
+    fn rev(start: &str, end: &str, val: f64, filed: &str) -> facts::Fact {
+        facts::Fact {
+            start: Some(day(start)),
+            end: day(end),
+            val,
+            accn: format!("a-{filed}"),
+            filed: day(filed),
+            fy: None,
+            fp: None,
+        }
+    }
+
+    fn revenues(list: Vec<facts::Fact>) -> facts::Facts {
+        facts::Facts::from([("Revenues".to_owned(), list)])
+    }
+
+    fn sec(figi: &str, valid_to: Option<&str>) -> Security {
+        Security {
+            figi: figi.into(),
+            ticker: figi.into(),
+            valid_to: valid_to.map(day),
+        }
+    }
+
+    /// A successor's first 10-Q: Q3 2015, filed 2015-11-02 in the accession `a-2015-11-02`.
+    fn q3_2015() -> Vec<facts::Filing> {
+        vec![facts::Filing {
+            accession: "a-2015-11-02".into(),
+            filing_date: day("2015-11-02"),
+            report_date: Some(day("2015-09-30")),
+            form: "10-Q".into(),
+            acceptance: None,
+            items: Vec::new(),
+        }]
+    }
+
+    #[test]
+    fn a_predecessor_fact_filed_after_its_spell_does_not_enter() {
+        // The spell ends on the predecessor's last filing, its Q2 10-Q.
+        let by_cik = BTreeMap::from([
+            ("C".to_owned(), vec![sec("F", None)]),
+            ("P".to_owned(), vec![sec("F", Some("2015-08-01"))]),
+        ]);
+        let pred = revenues(vec![
+            rev("2014-10-01", "2014-12-31", 10.0, "2015-02-20"),
+            rev("2015-01-01", "2015-03-31", 10.0, "2015-05-01"),
+            rev("2015-04-01", "2015-06-30", 10.0, "2015-08-01"),
+            // After the spell's end the CIK is another entity: its 99 for Q2 must not enter.
+            rev("2015-04-01", "2015-06-30", 99.0, "2015-09-01"),
+        ]);
+        let own = revenues(vec![rev("2015-07-01", "2015-09-30", 12.0, "2015-11-02")]);
+        let (per_sec, _) = filer_rows(
+            &spells(&by_cik),
+            "C",
+            &by_cik["C"],
+            &q3_2015(),
+            &own,
+            day("2026-01-01"),
+            &mut |c| {
+                assert_eq!(c, "P");
+                Ok(pred.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(per_sec[0].1[0].ttm.get("revenues"), Some(&42.0));
+    }
+
+    #[test]
+    fn a_filer_rows_own_values_never_take_a_predecessor_fact() {
+        // A joint filing before the spell's end: the predecessor's companyfacts holds the
+        // successor's accession with another balance sheet figure.
+        let by_cik = BTreeMap::from([
+            ("C".to_owned(), vec![sec("F", None)]),
+            ("P".to_owned(), vec![sec("F", Some("2015-12-31"))]),
+        ]);
+        let assets = |val| {
+            facts::Facts::from([(
+                "Assets".to_owned(),
+                vec![facts::Fact {
+                    start: None,
+                    ..rev("2015-07-01", "2015-09-30", val, "2015-11-02")
+                }],
+            )])
+        };
+        let (per_sec, _) = filer_rows(
+            &spells(&by_cik),
+            "C",
+            &by_cik["C"],
+            &q3_2015(),
+            &assets(100.0),
+            day("2026-01-01"),
+            &mut |_| Ok(assets(999.0)),
+        )
+        .unwrap();
+        assert_eq!(per_sec[0].1[0].values["total_assets"], 100.0);
+    }
+
+    #[test]
+    fn filer_rows_read_the_predecessors_that_end_before_the_filer() {
+        // BLK's chain: P1 until 2006, P2 until 2024, C since. F and G read both through C; H, a
+        // later security of C, has no spell.
+        let by_cik = BTreeMap::from([
+            (
+                "C".to_owned(),
+                vec![sec("F", None), sec("G", None), sec("H", None)],
+            ),
+            (
+                "P1".to_owned(),
+                vec![sec("F", Some("2006-10-04")), sec("G", Some("2006-10-04"))],
+            ),
+            (
+                "P2".to_owned(),
+                vec![sec("F", Some("2024-09-30")), sec("G", Some("2024-09-30"))],
+            ),
+        ]);
+        let spells = spells(&by_cik);
+        let loads = |cik: &str| {
+            let mut calls = Vec::new();
+            let (per_sec, _) = filer_rows(
+                &spells,
+                cik,
+                &by_cik[cik],
+                &q3_2015(),
+                &facts::Facts::new(),
+                day("2026-01-01"),
+                &mut |c| {
+                    calls.push(c.to_owned());
+                    Ok(facts::Facts::new())
+                },
+            )
+            .unwrap();
+            (
+                calls,
+                per_sec.into_iter().map(|(_, r)| r).collect::<Vec<_>>(),
+            )
+        };
+        let (calls, rows) = loads("C");
+        // One computation for F and G (each predecessor loaded once), one for H.
+        assert_eq!(calls, ["P1", "P2"]);
+        assert!(Rc::ptr_eq(&rows[0], &rows[1]) && !Rc::ptr_eq(&rows[0], &rows[2]));
+        assert_eq!(loads("P2").0, ["P1"]);
+        assert!(loads("P1").0.is_empty());
+    }
+
+    #[test]
+    fn a_filer_without_predecessors_rows_are_unchanged() {
+        let by_cik = BTreeMap::from([("C".to_owned(), vec![sec("F", None)])]);
+        let own = revenues(vec![
+            rev("2014-10-01", "2014-12-31", 10.0, "2015-02-20"),
+            rev("2015-01-01", "2015-03-31", 10.0, "2015-05-01"),
+            rev("2015-04-01", "2015-06-30", 10.0, "2015-08-01"),
+            rev("2015-07-01", "2015-09-30", 12.0, "2015-11-02"),
+        ]);
+        let today = day("2026-01-01");
+        let mut calls: Vec<String> = Vec::new();
+        let (per_sec, d) = filer_rows(
+            &spells(&by_cik),
+            "C",
+            &by_cik["C"],
+            &q3_2015(),
+            &own,
+            today,
+            &mut |c| {
+                calls.push(c.to_owned());
+                Ok(facts::Facts::new())
+            },
+        )
+        .unwrap();
+        assert!(calls.is_empty(), "no predecessor to load: {calls:?}");
+        assert_eq!(
+            (per_sec[0].1.as_ref(), d),
+            (
+                &facts::rows(&q3_2015(), &own, &own, today).0,
+                facts::Dropped::default()
+            )
+        );
+        assert_eq!(per_sec[0].1[0].ttm.get("revenues"), Some(&42.0));
+    }
 
     #[test]
     fn a_predecessor_owns_its_filings_to_the_end_of_its_spell() {

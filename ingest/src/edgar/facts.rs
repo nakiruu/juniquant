@@ -9,7 +9,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
 
 /// Bumped when the parser's output changes.
-pub const PARSE_VERSION: &str = "3";
+pub const PARSE_VERSION: &str = "4";
 
 /// One filing from `submissions`.
 #[derive(Debug, Clone, PartialEq)]
@@ -210,6 +210,20 @@ pub fn parse_facts(body: &Value) -> Facts {
             out.insert(key, v);
         }
     }
+    out
+}
+
+/// For each tag, the facts of `a` and `b` merged and sorted by `filed`; on one day `b`'s come
+/// last, so a view as of that day takes `b`'s figure.
+#[must_use]
+pub fn union(a: &Facts, b: &Facts) -> Facts {
+    let mut out = a.clone();
+    for (tag, v) in b {
+        out.entry(tag.clone())
+            .or_default()
+            .extend(v.iter().cloned());
+    }
+    out.values_mut().for_each(|v| v.sort_by_key(|f| f.filed));
     out
 }
 
@@ -421,9 +435,15 @@ fn ratio(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 }
 
 /// The `fundamentals` rows of one filer, one per periodic filing with at least one fact,
-/// filed on or before `today`, ordered by filing date.
+/// filed on or before `today`, ordered by filing date. A row's own values come from `facts`, the
+/// filer's own; its TTMs read `history` (`facts`, or their [`union`] with a predecessor filer's).
 #[must_use]
-pub fn rows(filings: &[Filing], facts: &Facts, today: NaiveDate) -> (Vec<Row>, Dropped) {
+pub fn rows(
+    filings: &[Filing],
+    facts: &Facts,
+    history: &Facts,
+    today: NaiveDate,
+) -> (Vec<Row>, Dropped) {
     let mut dropped = Dropped::default();
     let mut fs: Vec<&Filing> = filings
         .iter()
@@ -479,7 +499,7 @@ pub fn rows(filings: &[Filing], facts: &Facts, today: NaiveDate) -> (Vec<Row>, D
             let t = if annual {
                 Some(x)
             } else {
-                ttm(v, pe, f.filing_date)
+                history.get(tag).and_then(|h| ttm(h, pe, f.filing_date))
             };
             Some((x, d, t))
         };
@@ -488,7 +508,7 @@ pub fn rows(filings: &[Filing], facts: &Facts, today: NaiveDate) -> (Vec<Row>, D
                 // The winning tag alone may lack four quarters (a tag switch): then take them from
                 // the field's tags, one tag per period, and no revenue quarter below zero.
                 let tt = tt.or_else(|| {
-                    let mut v = merged_view(facts, tags, f.filing_date);
+                    let mut v = merged_view(history, tags, f.filing_date);
                     if *field == "revenues" {
                         drop_negative_quarters(&mut v);
                     }
@@ -779,7 +799,7 @@ mod tests {
     #[test]
     fn quarters_ttm_prior_and_amendments() {
         let (fs, facts) = sample();
-        let (rows, dropped) = rows(&fs, &facts, d("2026-01-01"));
+        let (rows, dropped) = rows(&fs, &facts, &facts, d("2026-01-01"));
         let by = |a: &str| rows.iter().find(|r| r.accession == a).unwrap();
         assert_eq!(rows.len(), 6, "the 8-K is not periodic");
         assert_eq!(dropped, Dropped::default());
@@ -839,7 +859,8 @@ mod tests {
                 fact(None, "2020-08-01", 7.0, "plain", "2020-08-06"),
             ]}}},
         }});
-        let (rows, _) = rows(&filings(&subs), &parse_facts(&body), d("2026-01-01"));
+        let facts = parse_facts(&body);
+        let (rows, _) = rows(&filings(&subs), &facts, &facts, d("2026-01-01"));
         let got: Vec<(f64, &str, Option<NaiveDate>)> = rows
             .iter()
             .map(|r| {
@@ -865,12 +886,12 @@ mod tests {
     #[test]
     fn future_and_untagged_filings_are_dropped() {
         let (fs, facts) = sample();
-        let (rows, dropped) = rows(&fs, &facts, d("2024-12-01"));
+        let (rows, dropped) = rows(&fs, &facts, &facts, d("2024-12-01"));
         assert_eq!(rows.len(), 4);
         assert_eq!(dropped.future, 2);
         let mut fs = fs;
         fs[0].accession = "untagged".into();
-        let (_, dropped) = super::rows(&fs, &facts, d("2026-01-01"));
+        let (_, dropped) = super::rows(&fs, &facts, &facts, d("2026-01-01"));
         assert_eq!(dropped.no_facts, 1);
     }
 
@@ -891,15 +912,8 @@ mod tests {
         ]
     }
 
-    /// The row of the Q1 2018 10-Q, filed 2018-05-01, of a filer with these facts.
-    fn q1_2018(facts: &[Rev]) -> Row {
-        let subs = json!({
-            "accessionNumber": ["a-2018-05-01"],
-            "filingDate": ["2018-05-01"],
-            "reportDate": ["2018-03-31"],
-            "acceptanceDateTime": [""],
-            "form": ["10-Q"],
-        });
+    /// A filer's facts, parsed from a `companyfacts` body that holds them.
+    fn facts_of(facts: &[Rev]) -> Facts {
         let mut by_tag: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
         for (tag, start, end, val, filed) in facts {
             by_tag.entry(*tag).or_default().push(json!({
@@ -910,10 +924,148 @@ mod tests {
             .into_iter()
             .map(|(tag, list)| (tag, json!({"units": {"USD": list}})))
             .collect();
-        let body = json!({"facts": {"us-gaap": us_gaap}});
-        let (rows, _) = rows(&filings(&subs), &parse_facts(&body), d("2026-01-01"));
+        parse_facts(&json!({"facts": {"us-gaap": us_gaap}}))
+    }
+
+    /// The submissions of a filer with one 10-Q, filed on `filed` for the period ending `end`, in
+    /// the accession `a-<filed>`.
+    fn one_10q(filed: &str, end: &str) -> Vec<Filing> {
+        filings(&json!({
+            "accessionNumber": [format!("a-{filed}")],
+            "filingDate": [filed],
+            "reportDate": [end],
+            "acceptanceDateTime": [""],
+            "form": ["10-Q"],
+        }))
+    }
+
+    /// The row of the Q1 2018 10-Q, filed 2018-05-01, of a filer with these facts.
+    fn q1_2018(facts: &[Rev]) -> Row {
+        let facts = facts_of(facts);
+        let (rows, _) = rows(
+            &one_10q("2018-05-01", "2018-03-31"),
+            &facts,
+            &facts,
+            d("2026-01-01"),
+        );
         assert_eq!(rows.len(), 1);
         rows.into_iter().next().unwrap()
+    }
+
+    /// The predecessor's discrete quarters Q4 2014, Q1 2015 and Q2 2015, at 10 each.
+    fn predecessor_2015() -> Vec<Rev> {
+        vec![
+            ("Revenues", "2014-10-01", "2014-12-31", 10.0, "2015-02-20"),
+            ("Revenues", "2015-01-01", "2015-03-31", 10.0, "2015-05-01"),
+            ("Revenues", "2015-04-01", "2015-06-30", 10.0, "2015-08-01"),
+        ]
+    }
+
+    /// The row of the successor's first 10-Q (Q3 2015, filed 2015-11-02) from its own facts and
+    /// the history its TTMs read.
+    fn successor_q3_2015(own: &Facts, history: &Facts) -> Row {
+        let (rows, _) = rows(
+            &one_10q("2015-11-02", "2015-09-30"),
+            own,
+            history,
+            d("2026-01-01"),
+        );
+        assert_eq!(rows.len(), 1);
+        rows.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn successor_ttm_uses_predecessor_quarters() {
+        let own = facts_of(&[("Revenues", "2015-07-01", "2015-09-30", 12.0, "2015-11-02")]);
+        let pred = facts_of(&predecessor_2015());
+        let r = successor_q3_2015(&own, &union(&pred, &own));
+        assert_eq!(r.values["revenues"], 12.0);
+        // 12 + 10 + 10 + 10: the successor's own quarter and the predecessor's three before it.
+        assert_eq!(r.ttm.get("revenues"), Some(&42.0));
+        // Its own facts alone have one quarter.
+        assert_eq!(successor_q3_2015(&own, &own).ttm.get("revenues"), None);
+    }
+
+    #[test]
+    fn a_successor_ttm_keeps_its_winning_tag_across_the_predecessor() {
+        // The winning tag's chain runs through the predecessor's facts (12 + 10 + 10 + 10). A
+        // stitched view would take the predecessor's 20s under a higher tag instead (72).
+        let own = facts_of(&[(OLD, "2015-07-01", "2015-09-30", 12.0, "2015-11-02")]);
+        let mut pred: Vec<Rev> = predecessor_2015()
+            .into_iter()
+            .map(|(_, s, e, v, filed)| (OLD, s, e, v, filed))
+            .collect();
+        pred.extend(
+            predecessor_2015()
+                .into_iter()
+                .map(|(t, s, e, _, f)| (t, s, e, 20.0, f)),
+        );
+        let r = successor_q3_2015(&own, &union(&facts_of(&pred), &own));
+        assert_eq!(r.tag_used["revenues"], OLD);
+        assert_eq!(r.ttm.get("revenues"), Some(&42.0));
+    }
+
+    #[test]
+    fn a_successor_ttm_stitches_the_predecessors_other_tag() {
+        // DIS's shape: the successor tags `Revenues`, the predecessor's quarters are under the old
+        // tag, so only the stitched view of the union has four quarters.
+        let own = facts_of(&[("Revenues", "2015-07-01", "2015-09-30", 12.0, "2015-11-02")]);
+        let pred: Vec<Rev> = predecessor_2015()
+            .into_iter()
+            .map(|(_, s, e, v, filed)| (OLD, s, e, v, filed))
+            .collect();
+        let r = successor_q3_2015(&own, &union(&facts_of(&pred), &own));
+        assert_eq!(r.tag_used["revenues"], "Revenues");
+        assert_eq!(r.ttm.get("revenues"), Some(&42.0));
+    }
+
+    #[test]
+    fn union_merges_each_tags_facts_by_filing_date() {
+        let a = facts_of(&[
+            ("Revenues", "2015-01-01", "2015-03-31", 1.0, "2015-05-01"),
+            ("Revenues", "2015-07-01", "2015-09-30", 3.0, "2015-11-02"),
+            (
+                "NetIncomeLoss",
+                "2015-01-01",
+                "2015-03-31",
+                7.0,
+                "2015-05-01",
+            ),
+        ]);
+        let b = facts_of(&[
+            ("Revenues", "2015-04-01", "2015-06-30", 2.0, "2015-08-01"),
+            // Filed the same day as one of `a`'s: it comes after it, so a view takes it.
+            ("Revenues", "2015-07-01", "2015-09-30", 4.0, "2015-11-02"),
+            ("GrossProfit", "2015-01-01", "2015-03-31", 5.0, "2015-05-01"),
+        ]);
+        let u = union(&a, &b);
+        let vals = |tag: &str| u[tag].iter().map(|f| f.val).collect::<Vec<_>>();
+        assert_eq!(vals("Revenues"), [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(
+            (vals("NetIncomeLoss"), vals("GrossProfit")),
+            (vec![7.0], vec![5.0])
+        );
+        assert_eq!(u.len(), 3);
+        assert!(u["Revenues"].windows(2).all(|w| w[0].filed <= w[1].filed));
+    }
+
+    #[test]
+    fn a_successor_rows_own_values_never_come_from_a_predecessor_fact() {
+        // The successor's 10-Q reports revenue as nine months only (32) and its balance sheet. The
+        // predecessor has the six months (20), and, under the successor's own accession (a joint
+        // filing), another balance sheet figure (999).
+        let own = facts_of(&[
+            ("Revenues", "2015-01-01", "2015-09-30", 32.0, "2015-11-02"),
+            ("Assets", "", "2015-09-30", 100.0, "2015-11-02"),
+        ]);
+        let pred = facts_of(&[
+            ("Revenues", "2015-01-01", "2015-06-30", 20.0, "2015-08-01"),
+            ("Assets", "", "2015-09-30", 999.0, "2015-11-02"),
+        ]);
+        let r = successor_q3_2015(&own, &union(&pred, &own));
+        // Q3 = 32 - 20 would take the predecessor's six months: the row has no revenue of its own.
+        assert!(!r.values.contains_key("revenues"), "{:?}", r.values);
+        assert_eq!(r.values["total_assets"], 100.0);
     }
 
     #[test]

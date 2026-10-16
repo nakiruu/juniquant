@@ -2592,7 +2592,7 @@ fn edgar_daily() -> Result<(), String> {
     use ingest::infra::quality::{Level, Row};
     let s = setup("edgar-daily")?;
     let by_cik = filer_securities(&s.lake)?;
-    let (zip_chunk, _) = latest_zip(&s, "companyfacts_zip")?;
+    let (zip_chunk, facts_path) = latest_zip(&s, "companyfacts_zip")?;
     let (_, subs_path) = latest_zip(&s, "submissions_zip")?;
     let zip_date = NaiveDate::parse_from_str(&zip_chunk, "%Y-%m-%d")
         .map_err(|e| format!("{zip_chunk}: {e}"))?;
@@ -2653,6 +2653,11 @@ fn edgar_daily() -> Result<(), String> {
         }
     }
     let mut subs = edgar::open(&subs_path).map_err(|e| format!("{}: {e}", subs_path.display()))?;
+    // shortcut: a predecessor's facts come from the zip, so one it filed after the zip is missed
+    // until the next zip; fetch its companyfacts if a succession ever lands between zips.
+    let mut facts_zip =
+        edgar::open(&facts_path).map_err(|e| format!("{}: {e}", facts_path.display()))?;
+    let spells = edgar::spells(&by_cik);
     let (mut staged, mut rows_staged, mut failed) = (0usize, 0usize, Vec::new());
     for (d, cik) in &todo {
         let entity = format!("CIK{cik}");
@@ -2703,10 +2708,18 @@ fn edgar_daily() -> Result<(), String> {
             );
         }
         let from = *d - chrono::Duration::days(3);
-        let (rows, _) = facts::rows(&filings, &facts::parse_facts(&body), s.today);
-        let rows: Vec<_> = rows.into_iter().filter(|r| r.filing_date >= from).collect();
         let secs = by_cik.get(cik).map(Vec::as_slice).unwrap_or_default();
-        let batch = edgar::filer_batch(cik, secs, &rows).map_err(|e| e.to_string())?;
+        let (per_sec, _) = edgar::filer_rows(
+            &spells,
+            cik,
+            secs,
+            &filings,
+            &facts::parse_facts(&body),
+            s.today,
+            &mut |c| edgar::filer_facts(&mut facts_zip, c),
+        )
+        .map_err(|e| e.to_string())?;
+        let batch = edgar::filer_batch(cik, &per_sec, from).map_err(|e| e.to_string())?;
         ingest::infra::stage::write_stage(
             &s.paths.stage,
             &s.manifest,
