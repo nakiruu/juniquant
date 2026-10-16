@@ -61,6 +61,44 @@ golden fixtures and package tests; the schema registry check; markdown and link 
 pre-commit hook's own tests. `cargo test --workspace` passed on `i2-probes` on 2026-10-11, when
 the W5 code was still uncommitted (not rerun for this update).
 
+## `sp_ratio` inputs, measured 2026-10-16
+
+Plan Task 4.4, for the owner's decisions O7 and O8. The numbers are the share of eligible
+universe rows with a `revenue_ttm`, measured on the lake after Tasks 4.1 and 4.2
+(`fundamentals` of 2026-10-15). The "before" figures are the plan's, from before Task 4.1. Its
+fallback had no age limit. The 455-day query without its limit, on today's lake, matches the
+five figures the plan states (its range ends and 2018); the plan gives no interior years, so
+those cannot be compared.
+
+| Years | Latest filing, before | Latest filing, now | Fallback, before (any age) | Fallback within 455 days, now |
+|---|---|---|---|---|
+| 2012-17 | 75.7-81.1% | 77.2-82.4% | 81.0-86.6% | 80.7-84.7% |
+| 2018 | 62.0% | 82.2% | 86.2% | 84.1% |
+| 2019 | 73.0% | 88.4% | 91.2-93.6% (2019-26) | 90.2% |
+| 2020-26 | 85.2-88.2% | 88.0-90.0% | see 2019 | 90.7-92.1% |
+
+- **Pass marks:**
+  - on the latest filing, 2018 (82.2%) is within 3 points of 2017 (81.6%): **pass**;
+  - with the 455-day fallback, 2013-18 sit at 83.8-84.7%, short of 85% by 1,213-4,477 rows a
+    year: **fail**. 2019-26 pass.
+- **The 2018 misses, 72,216 rows:**
+  - 50,401 rows (246 securities) have fundamentals but no revenue TTM yet: banks 19,612 rows
+    (96 securities), REITs 11,897 (52) and one real-estate name 251, pharma 3,944 (26), oil
+    and gas 3,478 (15), brokers, personal credit, investment advice and other finance services
+    3,349 (16, no insurer),
+    utilities 2,469 (14), other 5,401 (26);
+  - 9,299 rows (55 securities) have a newest TTM older than 455 days;
+  - 12,516 rows (77 securities) have no fundamentals row yet.
+- **Revenue-like tags (for O8)**, in 200 sampled 2018 filers with a null `revenues` row. Only 68
+  of the 200 are eligible on any 2018 day, so these are filer counts, not universe rows:
+  - 78 of the 200 report none of the six tags in 2017-19; 56 of those 78 are financial;
+  - the top candidates are bank lines. With filer counts: `InterestIncomeExpenseNet` 102
+    (21 of them non-financial, where it is net interest, not revenue),
+    `InterestAndDividendIncomeOperating` 77, `NoninterestIncome` 75,
+    `InterestIncomeExpenseAfterProvisionForLoanLoss` 74, `InterestAndFeeIncomeLoansAndLeases` 64;
+  - the full list and the method are in the Task 4.4 report,
+    `/srv/quant/reports/sp-ratio-inputs-2026-10-16.md` (outside the repository).
+
 ## Open items
 
 **Probes**
