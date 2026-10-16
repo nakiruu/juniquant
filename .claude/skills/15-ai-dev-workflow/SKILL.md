@@ -236,9 +236,10 @@ Example:
     Constitution: §2, §5
     Skills: 02-panel-construction, 13-parquet-lake
 
-Layer prefixes: `ingest`, `panel`, `gspqr`, `tcp`, `evt`, `regime`,
+Layer prefixes: `ingest`, `features`, `panel`, `gspqr`, `tcp`, `evt`, `regime`,
 `conviction`, `portfolio`, `lock`, `exec`, `bus`, `ffi`, `parquet`,
-`backtest`, `frontend`, `constitution`, `skills`, `docs`.
+`backtest`, `frontend`, `constitution`, `skills`, `docs` (`features` for the
+Julia `features/` package).
 
 Commits that touch the constitution use `constitution:` and must update
 `AMENDMENTS.md` in the same commit.

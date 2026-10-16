@@ -85,9 +85,10 @@ letter after a dot. Grammar for tradable symbols:
    outside the universe.
 6. A vendor ticker without a separator for a class share (an `A` or `B`
    fused to the base, for example `BRKB`) cannot be derived by a rule. It is
-   mapped through the `alias` rows of `config/identifier_overrides.csv`
-   (`vendor_ticker -> canonical`); without an alias it is treated as a
-   different symbol and the unresolved gate (G5) shows it.
+   treated as a different symbol and the unresolved gate (G5) shows it. The
+   `alias` rows (`vendor_ticker -> canonical`) once planned for
+   `config/identifier_overrides.csv` are not built: that file holds reviewed
+   predecessor filers only (§4 rule 1).
 
 **Vendor renderings** `render(CANON, vendor)`, the inverse direction:
 
@@ -153,7 +154,9 @@ One row per security (listed share class), keyed by the US composite FIGI
    `from_date` (empty: unknown) (recorded only: fundamentals and filing_events read valid_to
    alone, so the filer's filings before from_date still become the security's; leave it
    empty), `valid_to` its `to_date`, source `override`, so
-   `fundamentals` and `filing_events` take that filer's filings up to `to_date`. A row is never
+   `fundamentals` and `filing_events` take that filer's filings up to `to_date` once identity,
+   `edgar events` (J6) and `edgar fundamentals` (J7) have run in that order (then gates, J9,
+   gates and preflight). A row is never
    dropped because another security has the filer as its CIK (PSKY's Paramount Global is
    VIAC's and PARAA's); a row that repeats an automatic spell is dropped with a WARN row
    (`data_quality`, dataset `security_spells`). An unknown FIGI, an empty `to_date`, a
@@ -242,8 +245,12 @@ belongs to the newer holder; the coverage job guards against attaching it to
 the older one (`SURVIVORSHIP.md` §4).
 
 **Unresolved gate G5.** At most 1% of snapshot ticker-rows (0.5% by weight)
-may be unresolved. Above that the build fails and the list is the work queue
-for `identifier_overrides.csv`. This is expected to need manual work for
+may be unresolved. Above that the build fails. An unresolved holding is fixed by
+an identity refresh that teaches `security_master` the ticker: the next
+`ishares snapshot` then re-stages each archived snapshot whose missing tickers
+resolve (then J9, gates and preflight, so that the universe takes the FIGIs).
+`identifier_overrides.csv` does not fix it: it holds reviewed
+predecessor filers only (§4 rule 1). This is expected to need manual work for
 delisted names at first.
 
 ## 5. Eligibility, Derived Per Date From Trailing Metrics Only

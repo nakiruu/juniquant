@@ -3429,6 +3429,10 @@ pub mod run {
     }
 
     /// `(figi, cik, ticker)` of each row of a `security_master` batch.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::Other`] for a batch without the `figi`, `cik` or `ticker` column.
     fn securities(
         master: &arrow::array::RecordBatch,
     ) -> Result<Vec<(String, Option<String>, String)>, RunError> {
@@ -3454,6 +3458,10 @@ pub mod run {
     /// CIK -> its 8-K12B/8-K12G3, Form 25/15 and report filings (all that [`super::succession`]
     /// reads), from the landed quarterly form indexes (`quant-ingest edgar fetch`): a filer of
     /// any name, without reading every submissions JSON.
+    ///
+    /// # Errors
+    ///
+    /// A manifest error, or a landed index that cannot be read.
     // shortcut: the indexes start in 2005q1, so a notice before 2006 can miss a predecessor whose last report predates them; read those filers' submissions if one matters.
     fn index_forms(job: &Job, today: NaiveDate) -> Result<HashMap<String, super::Forms>, RunError> {
         let wanted: Vec<&str> = super::SUCCESSION_FORMS
@@ -3477,6 +3485,10 @@ pub mod run {
     /// each security's ticker and its `eligible_days`: the eligible days of the last `universe`
     /// from 2011-07-01 ([`crate::gates::xbrl_start`]) before both the notice and the security's
     /// first `fundamentals` row, the days a predecessor could fill ([`super::gap_days`]).
+    ///
+    /// # Errors
+    ///
+    /// A lake read error (`universe`, `fundamentals`), or an I/O or CSV error on `path`.
     fn write_candidates(
         path: &Path,
         found: &[super::Candidate],

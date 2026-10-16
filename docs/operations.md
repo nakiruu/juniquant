@@ -181,10 +181,12 @@ the day after its as-of date. Then the query's first line, 2026-10-14, appears a
 - On a weekend or holiday the sources are expected to serve the last business day's files again
   (iShares served Friday's on Sunday 2026-10-11; Nasdaq Trader is still to verify, see
   `SOURCES.md`). Then the `ishares:` lines repeat the previous as-of date, the `listings:` lines
-  the previous creation stamp, and the compaction line counts the repeated rows as dropped:
-  `duplicates` equals the two files' holdings (371 + 270 = 641 on 2026-10-13's counts) and
-  `rows` stays what it was the night before. That is not a failure. The first weekend is
-  2026-10-17/18.
+  the previous creation stamp, and the compaction line counts the repeated rows as dropped.
+  `duplicates` is a running total over every stage file: each night that repeats an as-of date
+  adds the two files' holdings (641 at 2026-10-13's counts), it never returns to 0, and `rows`
+  stays what it was the night before. With the one-day lag seen so far, Saturday's run brings
+  Friday's file and Sunday's and Monday's runs repeat it (641 after Sunday 10-18, 1,282 after
+  Monday 10-19). That is not a failure. The first weekend is 2026-10-17/18.
 - After 10 business days, this query must show every business day once for each ETF
   (`export PATH="$HOME/.duckdb/cli/latest:$PATH"`):
 

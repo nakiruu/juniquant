@@ -687,6 +687,10 @@ fn ishares_snapshot() -> Result<(), String> {
 /// that file's earlier failed days (`Manifest::supersede_failed`). A fatal fetch error (a
 /// refusal, a disk error) stops the source, so the file after it is not tried, but `data_quality`
 /// is still written.
+///
+/// # Errors
+///
+/// A setup, manifest, disk or lake error, or a file not archived (one message per file).
 fn listings_archive() -> Result<(), String> {
     let Setup {
         paths,
@@ -724,7 +728,11 @@ fn listings_archive() -> Result<(), String> {
 }
 
 /// The loop of [`listings_archive`] over `files` (`(kind, url)`), so that a test can serve them:
-/// one message per file that is not archived. `Err` only for a manifest or disk error.
+/// one message per file that is not archived.
+///
+/// # Errors
+///
+/// A manifest or disk error only.
 async fn archive_listings(
     fetcher: &Fetcher,
     manifest: &Manifest,
