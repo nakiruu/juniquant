@@ -147,9 +147,16 @@ One row per security (listed share class), keyed by the US composite FIGI
 **Resolution of CIK, in order (first success wins; the method is recorded in
 `resolution`):**
 
-1. `manual`: a row in `config/identifier_overrides.csv` (owner-maintained,
-   committed; columns `ticker,cik,from_date,to_date,note`, plus `alias` rows
-   as in §3). Always wins.
+1. `override`: a row in `config/identifier_overrides.csv` (owner-reviewed, committed; columns
+   `figi,cik,from_date,to_date,note`, ADR 0001). Built 2026-10-16 for predecessor filers only
+   (below): each row is a `cik` spell of the FIGI in `security_spells`, `valid_from` its
+   `from_date` (empty: unknown), `valid_to` its `to_date`, source `override`, so
+   `fundamentals` and `filing_events` take that filer's filings up to `to_date`. A row is never
+   dropped because another security has the filer as its CIK (PSKY's Paramount Global is
+   VIAC's and PARAA's); a row that repeats an automatic spell is dropped with a WARN row
+   (`data_quality`, dataset `security_spells`). An unknown FIGI, an empty `to_date`, a
+   `from_date` after it, or the security's own CIK stops the run. Not built: overriding the
+   current CIK, and the `alias` rows of §3.
 2. `exact`: the canonical ticker equals a ticker of the current
    `company_tickers` map, or of a submissions `tickers[]` entry.
 3. `name`: the normalized holdings name (upper-case, punctuation and
@@ -169,7 +176,17 @@ names of exactly one CIK. `resolution` keeps the FIGI path; the name method is r
 only when the filer's reports (10-K, 10-Q, 20-F or 40-F; the landed submissions zip) overlap
 the security's price span, with a year of slack each side; an unrelated filer with the same
 name filed in another era. No price span or no report: null.
-Rule 1 is not implemented yet. First run: securities without a CIK fell from 5,165 to 956.
+First run: securities without a CIK fell from 5,165 to 956. Rule 1 (2026-10-16): every run
+also writes `$QUANT_ROOT/reports/predecessor_candidates.csv`
+(`figi,ticker,successor_cik,notice,candidate_cik,candidate_name,score,eligible_days`), the
+owner's review list (O6): for each security with no `cik` spell whose filer filed an 8-K12B
+or 8-K12G3, every filer of any name that passes the succession test below (read from the
+landed quarterly form indexes, 2005 on), best first by `score` = 4 for the successor's SIC,
+2 for its business address (street and 5-digit ZIP), 1 for its phone (the submissions JSON
+of the zip's date); `eligible_days` counts the security's eligible `universe` days before the
+notice. An accepted row is copied to the overrides file with `to_date` the day before the
+notice. `--offline DATE` sends no request at all: OpenFIGI and the SEC also answer from the
+landing zone, the SEC's dated files as landed for DATE.
 
 **Amended 2026-10-13 (gate G7, the CIK half of D17).** An audit of the stale eligible days
 found three faults in rule 3, fixed in J4a:
@@ -196,7 +213,8 @@ predecessor: a `cik` spell in `security_spells` valid to the day before the noti
 `edgar_succession`), up to three back (BlackRock 2024 and 2006). `fundamentals` and
 `filing_events` then take the predecessor's filings up to that day. Not linked, never guessed:
 two candidates, a filer another security has as its CIK, one two securities would share, and
-a predecessor with another name (Bunge Ltd, Paramount Global, Apache, HollyFrontier).
+a predecessor with another name (Bunge Ltd, Paramount Global, Apache, HollyFrontier); those
+reach the owner as candidates and enter through rule 1.
 
 **Renames.** The same CIK appears under ticker X before a date and ticker Y
 after (a `formerNames` entry bridges them, or a manual row). It is one

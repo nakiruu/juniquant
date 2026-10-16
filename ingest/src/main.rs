@@ -330,15 +330,11 @@ fn identity(rest: &[&str]) -> Result<(), String> {
         quality,
         mut ctx,
     } = set;
-    // OpenFIGI and the SEC stay online (free); EODHD answers only from the landed lists.
-    if offline.is_some() {
-        ctx.fetcher.set_offline();
-    }
     let email = std::env::var("SEC_EDGAR_EMAIL")
         .ok()
         .filter(|e| !e.is_empty())
         .ok_or("SEC_EDGAR_EMAIL is not set")?;
-    let sec = Fetcher::new(
+    let mut sec = Fetcher::new(
         SourceSpec::SEC_13F,
         &format!("juniquant research {email}"),
         manifest.clone(),
@@ -367,6 +363,15 @@ fn identity(rest: &[&str]) -> Result<(), String> {
             .with_header("X-OPENFIGI-APIKEY", k)
             .map_err(|e| e.to_string())?;
     }
+    // An offline run sends no request: EODHD, OpenFIGI and the SEC answer from the landing zone,
+    // the SEC's dated files (ticker map, name list) as landed for DATE.
+    if offline.is_some() {
+        ctx.fetcher.set_offline();
+        sec.set_offline();
+        figi.set_offline();
+    }
+    let config =
+        std::env::var(calendar::ENV_QUANT_CONFIG).map_err(|_| "QUANT_CONFIG is not set")?;
     let start = ctx.from;
     // The quarter before BACKFILL_START: a CUSIP listed then is still trading at the start.
     let first = if start.month() <= 3 {
@@ -393,6 +398,12 @@ fn identity(rest: &[&str]) -> Result<(), String> {
             Some(2_000)
         },
         submissions,
+        overrides: std::path::Path::new(&config).join("identifier_overrides.csv"),
+        // `$QUANT_ROOT/reports`.
+        candidates_csv: paths
+            .raw
+            .with_file_name("reports")
+            .join("predecessor_candidates.csv"),
     };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -406,7 +417,7 @@ fn identity(rest: &[&str]) -> Result<(), String> {
             Some(want) => all.into_iter().filter(|c| want.contains(&c.code)).collect(),
             None => all,
         };
-        run_identity(&job, &lake, today, Some(list))
+        run_identity(&job, &lake, offline.unwrap_or(today), Some(list))
             .await
             .map_err(|e| e.to_string())
     });

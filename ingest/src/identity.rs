@@ -3,7 +3,8 @@
 //! without one, through a CUSIP from the SEC 13(f) lists whose OpenFIGI name equals the
 //! code's name. The result is `security_master` (#31) and `security_spells` (#36).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -14,6 +15,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::{Value, json};
 
 use crate::eodhd::Code;
+use crate::infra::quality::{Level, QualityLog, Row};
 
 /// A 9-character CUSIP with a valid check digit (the modulus-10 "double add double" rule).
 #[must_use]
@@ -748,6 +750,108 @@ pub fn predecessors(
     out
 }
 
+/// A filer's name, SIC code, business address and phone, from its submissions JSON.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilerMeta {
+    /// The filer's name.
+    pub name: String,
+    /// SIC code.
+    pub sic: Option<String>,
+    /// Business address: street line 1 (letters and digits, upper case) and the 5-digit ZIP.
+    pub address: Option<String>,
+    /// Phone: its last ten digits.
+    pub phone: Option<String>,
+}
+
+/// The [`FilerMeta`] of a submissions JSON (`CIK##########.json`).
+#[must_use]
+pub fn filer_meta(v: &Value) -> FilerMeta {
+    let text = |p: &str| {
+        v.pointer(p)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let only = |s: &str, keep: fn(&char) -> bool| -> String {
+        s.chars()
+            .filter(keep)
+            .collect::<String>()
+            .to_ascii_uppercase()
+    };
+    let street = text("/addresses/business/street1").map(|s| only(s, char::is_ascii_alphanumeric));
+    let zip = text("/addresses/business/zipCode").map(|z| z.get(..5).unwrap_or(z));
+    let phone = text("/phone")
+        .map(|p| only(p, char::is_ascii_digit))
+        .filter(|d| !d.is_empty());
+    FilerMeta {
+        name: text("/name").unwrap_or_default().to_owned(),
+        sic: text("/sic").map(str::to_owned),
+        address: street.zip(zip).map(|(s, z)| format!("{s} {z}")),
+        phone: phone.map(|d| d.get(d.len().saturating_sub(10)..).unwrap_or(&d).to_owned()),
+    }
+}
+
+/// A filer that may be a security's predecessor, for the owner's review (O6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    /// The security.
+    pub figi: String,
+    /// Its filer, the successor issuer.
+    pub successor_cik: String,
+    /// The successor's 8-K12B or 8-K12G3 ([`succession`]).
+    pub notice: NaiveDate,
+    /// The candidate filer.
+    pub cik: String,
+    /// Its name.
+    pub name: String,
+    /// Same SIC as the successor 4, same business address 2, same phone 1 (0-7).
+    pub score: u8,
+}
+
+/// Every filer of `forms` that passes [`succession`] for the filer of a security of
+/// `successors` (`(figi, cik)`), each security's best first: by the same SIC, then the same
+/// business address, then the same phone as its filer (`meta`, [`FilerMeta`]); then by CIK.
+#[must_use]
+pub fn succession_candidates(
+    successors: &[(String, String)],
+    forms: &HashMap<String, Forms>,
+    meta: &HashMap<String, FilerMeta>,
+) -> Vec<Candidate> {
+    let none = FilerMeta::default();
+    let meta_of = |c: &str| meta.get(c).unwrap_or(&none);
+    let same = |a: &Option<String>, b: &Option<String>| u8::from(a.is_some() && a == b);
+    let mut out = Vec::new();
+    for (figi, cik) in successors {
+        let Some(later) = forms
+            .get(cik)
+            .filter(|f| f.iter().any(|x| SUCCESSION_FORMS.contains(&x.0.as_str())))
+        else {
+            continue;
+        };
+        let m = meta_of(cik);
+        let mut found: Vec<Candidate> = forms
+            .iter()
+            .filter(|(k, _)| *k != cik)
+            .filter_map(|(k, earlier)| {
+                let c = meta_of(k);
+                Some(Candidate {
+                    figi: figi.clone(),
+                    successor_cik: cik.clone(),
+                    notice: succession(earlier, later)?,
+                    cik: k.clone(),
+                    name: c.name.clone(),
+                    score: 4 * same(&m.sic, &c.sic)
+                        + 2 * same(&m.address, &c.address)
+                        + same(&m.phone, &c.phone),
+                })
+            })
+            .collect();
+        found.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.cik.cmp(&b.cik)));
+        out.extend(found);
+    }
+    out
+}
+
 /// `(CIK, filing span, price span)` of a security whose name several filers share.
 pub type SharedCik = (String, (NaiveDate, NaiveDate), (NaiveDate, NaiveDate));
 
@@ -1239,10 +1343,64 @@ type SpellKey<'a> = (String, &'a str, String);
 /// `(valid_from, valid_to, source)`.
 type Span<'a> = (Option<NaiveDate>, Option<NaiveDate>, &'a str);
 
+/// A reviewed predecessor filer: `(figi, 10-digit CIK, from_date, to_date)`.
+pub type Override = (String, String, Option<NaiveDate>, NaiveDate);
+
+/// The owner's predecessor filers in `path` (`config/identifier_overrides.csv`, columns
+/// `figi,cik,from_date,to_date,note`; `UNIVERSE.md` §4 rule 1). An empty `from_date` is
+/// unknown; `note` is for the reader. Each row becomes a `cik` spell ([`spells_batch`]).
+///
+/// # Errors
+///
+/// The file cannot be read or has other columns; a row's FIGI is not in `figis`, its CIK is
+/// not a number, a date does not parse, `to_date` is empty or `from_date` is after it.
+pub fn overrides(path: &Path, figis: &HashSet<String>) -> Result<Vec<Override>, String> {
+    let at = |line: u64, e: &dyn std::fmt::Display| format!("{}:{line}: {e}", path.display());
+    let mut r = csv::ReaderBuilder::new()
+        .trim(csv::Trim::All)
+        .from_path(path)
+        .map_err(|e| at(0, &e))?;
+    let columns = "figi,cik,from_date,to_date,note";
+    let head = r.headers().map_err(|e| at(1, &e))?;
+    if head.iter().collect::<Vec<_>>().join(",") != columns {
+        return Err(at(1, &format!("the columns must be {columns}")));
+    }
+    let mut out = Vec::new();
+    for row in r.records() {
+        let row = row.map_err(|e| at(0, &e))?;
+        let line = row.position().map_or(0, csv::Position::line);
+        let get = |i| row.get(i).unwrap_or_default();
+        let date = |s: &str| {
+            NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|e| at(line, &format!("{s:?}: {e}")))
+        };
+        let figi = get(0);
+        if !figis.contains(figi) {
+            return Err(at(line, &format!("unknown figi {figi:?}")));
+        }
+        let cik: u64 = get(1)
+            .parse()
+            .map_err(|_| at(line, &format!("cik {:?} is not a number", get(1))))?;
+        let from = Some(get(2))
+            .filter(|s| !s.is_empty())
+            .map(date)
+            .transpose()?;
+        let to = match get(3) {
+            "" => return Err(at(line, &"no to_date")),
+            s => date(s)?,
+        };
+        if from.is_some_and(|f| f > to) {
+            return Err(at(line, &"from_date is after to_date"));
+        }
+        out.push((figi.to_owned(), format!("{cik:010}"), from, to));
+    }
+    Ok(out)
+}
+
 /// `security_spells` rows: each code's EODHD code, ticker, ISIN and CUSIP; the CUSIP of a
 /// 13(f) resolution carries the first and last quarter it was listed; a predecessor filer's
 /// CIK (`preds`, by FIGI, [`master_predecessors`]) is valid to the day before its successor's
-/// notice (source `edgar_succession`).
+/// notice (source `edgar_succession`); an owner's row ([`overrides`]) from its `from_date` to its
+/// `to_date` (source `override`).
 ///
 /// # Errors
 ///
@@ -1251,6 +1409,8 @@ pub fn spells_batch(
     resolved: &[Resolved],
     cusip_span: &BTreeMap<String, (NaiveDate, NaiveDate)>,
     preds: &BTreeMap<String, Vec<Predecessor>>,
+    ovr: &[Override],
+    quality: &QualityLog,
 ) -> Result<RecordBatch, arrow::error::ArrowError> {
     let mut rows: BTreeMap<SpellKey<'_>, Span<'_>> = BTreeMap::new();
     for (figi, p) in preds {
@@ -1259,6 +1419,27 @@ pub fn spells_batch(
                 (figi.clone(), "cik", cik.clone()),
                 (None, Some(*to), "edgar_succession"),
             );
+        }
+    }
+    // The owner's rows skip the `taken` rule of `master_predecessors`; a repeat is dropped.
+    for (figi, cik, from, to) in ovr {
+        match rows.entry((figi.clone(), "cik", cik.clone())) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert((*from, Some(*to), "override"));
+            }
+            std::collections::btree_map::Entry::Occupied(o) => quality.push(Row {
+                source: "SEC",
+                dataset: "security_spells".into(),
+                entity: figi.clone(),
+                chunk: format!("override {cik}"),
+                level: Level::Warn,
+                attempts: 0,
+                notes: Some(format!(
+                    "identifier_overrides: {figi} {cik} repeats its {} spell (to {}); row dropped",
+                    o.get().2,
+                    o.get().1.map_or("open".into(), |d| d.to_string())
+                )),
+            }),
         }
     }
     for r in resolved {
@@ -2166,7 +2347,14 @@ mod tests {
             "BBG000BKRK35".to_owned(),
             vec![("0000000009".to_owned(), d("2005-06-30"))],
         )]);
-        let s = spells_batch(&ok, &spans, &preds).unwrap();
+        let s = spells_batch(
+            &ok,
+            &spans,
+            &preds,
+            &[],
+            &QualityLog::new("test", d("2026-10-16")),
+        )
+        .unwrap();
         assert_eq!(
             s.num_rows(),
             8,
@@ -2182,11 +2370,286 @@ mod tests {
             [Some("0000000009".to_owned())]
         );
     }
+
+    type SpellRow = (
+        String,
+        String,
+        String,
+        Option<NaiveDate>,
+        Option<NaiveDate>,
+        String,
+    );
+
+    /// `(figi, id_type, value, valid_from, valid_to, source)` of each spell of `b`.
+    fn spell_rows(b: &RecordBatch) -> Vec<SpellRow> {
+        use arrow::array::AsArray;
+        use arrow::datatypes::Date32Type;
+        let s = |c: usize| b.column(c).as_string::<i32>().clone();
+        let d = |c: usize| b.column(c).as_primitive::<Date32Type>().clone();
+        let (f, t, v, from, to, src) = (s(0), s(1), s(2), d(3), d(4), s(5));
+        let date = |a: &arrow::array::Date32Array, i| a.is_valid(i).then(|| a.value_as_date(i));
+        (0..b.num_rows())
+            .map(|i| {
+                (
+                    f.value(i).to_owned(),
+                    t.value(i).to_owned(),
+                    v.value(i).to_owned(),
+                    date(&from, i).flatten(),
+                    date(&to, i).flatten(),
+                    src.value(i).to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// An overrides file with the header and `rows`.
+    fn overrides_file(rows: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("identifier_overrides.csv");
+        std::fs::write(&p, format!("figi,cik,from_date,to_date,note\n{rows}")).unwrap();
+        (dir, p)
+    }
+
+    const GOOGL: &str = "BBG009S39JX6";
+
+    #[test]
+    fn overrides_reject_an_unknown_figi() {
+        let (_dir, p) = overrides_file("BBG000NOPE00,1288776,,2015-10-01,not a security\n");
+        let e = overrides(&p, &HashSet::from([GOOGL.to_owned()])).unwrap_err();
+        assert!(e.contains("BBG000NOPE00"), "{e}");
+    }
+
+    #[test]
+    fn overrides_need_a_to_date() {
+        let (_dir, p) = overrides_file("BBG009S39JX6,1288776,2004-08-19,,Google Inc\n");
+        let e = overrides(&p, &HashSet::from([GOOGL.to_owned()])).unwrap_err();
+        assert!(e.contains("to_date"), "{e}");
+    }
+
+    #[test]
+    fn overrides_become_cik_spells() {
+        let (_dir, p) =
+            overrides_file("BBG009S39JX6,1288776,,2015-10-01,\"Google Inc, 8-K12B 2015-10-02\"\n");
+        let o = overrides(&p, &HashSet::from([GOOGL.to_owned()])).unwrap();
+        assert_eq!(
+            o,
+            [(
+                GOOGL.to_owned(),
+                "0001288776".to_owned(),
+                None,
+                day(2015, 10, 1)
+            )]
+        );
+        let log = QualityLog::new("test", day(2026, 10, 16));
+        let s = spells_batch(&[], &BTreeMap::new(), &BTreeMap::new(), &o, &log).unwrap();
+        assert_eq!(
+            spell_rows(&s),
+            [(
+                GOOGL.into(),
+                "cik".into(),
+                "0001288776".into(),
+                None,
+                Some(day(2015, 10, 1)),
+                "override".into()
+            )]
+        );
+        assert!(log.rows().is_empty());
+    }
+
+    #[test]
+    fn overrides_skip_the_taken_rule() {
+        // PSKY: Paramount Global (813828) is VIAC's filer, so the automatic rule never links it.
+        let (viac, psky) = ("BBG000C496P7", "BBG01VS5NK99");
+        let s = |v: &[&str]| Arc::new(StringArray::from(v.to_vec())) as ArrayRef;
+        let master = RecordBatch::try_new(
+            nullable(&[
+                ("figi", DataType::Utf8),
+                ("cik", DataType::Utf8),
+                ("name", DataType::Utf8),
+                ("figi_name", DataType::Utf8),
+            ]),
+            vec![
+                s(&[viac, psky]),
+                s(&["0000813828", "0002041610"]),
+                s(&["Paramount Global", "Paramount Skydance Corp"]),
+                s(&["PARAMOUNT GLOBAL", "PARAMOUNT GLOBAL"]),
+            ],
+        )
+        .unwrap();
+        let all = BTreeMap::from([
+            (
+                "0000813828",
+                vec![
+                    ("10-Q".to_owned(), day(2025, 5, 8)),
+                    ("25-NSE".to_owned(), day(2025, 8, 7)),
+                ],
+            ),
+            ("0002041610", vec![("8-K12B".to_owned(), day(2025, 8, 7))]),
+        ]);
+        let p0 = BTreeMap::from([
+            (viac.to_owned(), day(2005, 1, 3)),
+            (psky.to_owned(), day(2005, 1, 3)),
+        ]);
+        let auto = master_predecessors(
+            &master,
+            &p0,
+            &cik_candidates("PARAMOUNT GLOBAL:0000813828:\n"),
+            &mut |c| all.get(c).cloned(),
+        );
+        assert!(auto.is_empty(), "taken by VIAC");
+        let o = [(
+            psky.to_owned(),
+            "0000813828".to_owned(),
+            None,
+            day(2025, 8, 6),
+        )];
+        let log = QualityLog::new("test", day(2026, 10, 16));
+        let b = spells_batch(&[], &BTreeMap::new(), &auto, &o, &log).unwrap();
+        assert_eq!(
+            spell_rows(&b),
+            [(
+                psky.into(),
+                "cik".into(),
+                "0000813828".into(),
+                None,
+                Some(day(2025, 8, 6)),
+                "override".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn overrides_repeating_an_automatic_spell_are_dropped_with_a_warn() {
+        let dis = "BBG000BH4R78";
+        let auto = BTreeMap::from([(
+            dis.to_owned(),
+            vec![("0001001039".to_owned(), day(2019, 3, 19))],
+        )]);
+        let o = [(
+            dis.to_owned(),
+            "0001001039".to_owned(),
+            None,
+            day(2019, 3, 20),
+        )];
+        let log = QualityLog::new("test", day(2026, 10, 16));
+        let b = spells_batch(&[], &BTreeMap::new(), &auto, &o, &log).unwrap();
+        assert_eq!(
+            spell_rows(&b),
+            [(
+                dis.into(),
+                "cik".into(),
+                "0001001039".into(),
+                None,
+                Some(day(2019, 3, 19)),
+                "edgar_succession".into()
+            )]
+        );
+        let r = log.rows();
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].level, r[0].entity.as_str()), (Level::Warn, dis));
+    }
+
+    #[test]
+    fn candidates_rank_same_sic_and_address_first() {
+        let f = |v: &[(&str, NaiveDate)]| -> Forms {
+            v.iter().map(|(x, d)| ((*x).to_owned(), *d)).collect()
+        };
+        // Reported, then deregistered at Alphabet's notice.
+        let gone = f(&[("10-Q", day(2015, 7, 23)), ("25-NSE", day(2015, 10, 2))]);
+        let forms = HashMap::from([
+            (
+                "0001652044".to_owned(),
+                f(&[("8-K12B", day(2015, 10, 2)), ("10-Q", day(2015, 10, 29))]),
+            ),
+            ("0001288776".to_owned(), gone.clone()),
+            ("0000000002".to_owned(), gone.clone()),
+            ("0000000003".to_owned(), gone.clone()),
+            ("0000000004".to_owned(), gone.clone()),
+            ("0000000007".to_owned(), gone),
+            // Never deregistered (and a successor with no notice).
+            ("0000000005".to_owned(), f(&[("10-Q", day(2015, 7, 23))])),
+            // Deregistered, but no report in the 400 days before.
+            (
+                "0000000006".to_owned(),
+                f(&[("10-K", day(2010, 3, 1)), ("15-12B", day(2015, 10, 5))]),
+            ),
+        ]);
+        let m = |name: &str, sic: &str, street: &str, zip: &str, phone: &str| {
+            filer_meta(&json!({
+                "name": name, "sic": sic, "phone": phone,
+                "addresses": {"business": {"street1": street, "zipCode": zip}}
+            }))
+        };
+        let (here, there) = ("1600 Amphitheatre Parkway", "1 Elm St");
+        let meta = HashMap::from([
+            (
+                "0001652044".to_owned(),
+                m("Alphabet Inc.", "7370", here, "94043", "650-253-0000"),
+            ),
+            (
+                "0001288776".to_owned(),
+                m(
+                    "GOOGLE INC.",
+                    "7370",
+                    "1600 AMPHITHEATRE PARKWAY",
+                    "94043-1351",
+                    "650 253-0000",
+                ),
+            ),
+            (
+                "0000000002".to_owned(),
+                m("SIC", "7370", there, "10001", "212-555-0100"),
+            ),
+            (
+                "0000000003".to_owned(),
+                m("ADDRESS AND PHONE", "6798", here, "94043", "(650) 253-0000"),
+            ),
+            (
+                "0000000004".to_owned(),
+                m("ADDRESS", "6798", here, "94043", "212-555-0100"),
+            ),
+            (
+                "0000000007".to_owned(),
+                m("PHONE", "6798", there, "10001", "+1 650 253 0000"),
+            ),
+        ]);
+        let got = succession_candidates(
+            &[
+                (GOOGL.to_owned(), "0001652044".to_owned()),
+                ("BBG000NONE00".to_owned(), "0000000005".to_owned()),
+            ],
+            &forms,
+            &meta,
+        );
+        assert_eq!(
+            got.iter()
+                .map(|c| (c.cik.as_str(), c.score))
+                .collect::<Vec<_>>(),
+            [
+                ("0001288776", 7),
+                ("0000000002", 4),
+                ("0000000003", 3),
+                ("0000000004", 2),
+                ("0000000007", 1)
+            ]
+        );
+        assert_eq!(
+            got[0],
+            Candidate {
+                figi: GOOGL.into(),
+                successor_cik: "0001652044".into(),
+                notice: day(2015, 10, 2),
+                cik: "0001288776".into(),
+                name: "GOOGLE INC.".into(),
+                score: 7
+            }
+        );
+    }
 }
 
 /// The orchestration of a J4a run.
 pub mod run {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
     use std::path::Path;
 
     use arrow::array::AsArray;
@@ -2249,6 +2712,10 @@ pub mod run {
         /// The landed EDGAR submissions zip (the filers of the training-only keys, D17); `None`
         /// gives no such key.
         pub submissions: Option<std::path::PathBuf>,
+        /// `config/identifier_overrides.csv`: the owner's predecessor filers ([`super::overrides`]).
+        pub overrides: std::path::PathBuf,
+        /// Where the predecessor candidates go (`reports/predecessor_candidates.csv`).
+        pub candidates_csv: std::path::PathBuf,
     }
 
     /// What a run produced.
@@ -2723,6 +3190,66 @@ pub mod run {
             preds.values().map(Vec::len).sum::<usize>(),
             preds.len()
         );
+        let secs = securities(&master)?;
+        let figis: HashSet<String> = secs.iter().map(|s| s.0.clone()).collect();
+        let ovr = super::overrides(&job.overrides, &figis).map_err(RunError::Other)?;
+        if let Some(o) = ovr.iter().find(|o| {
+            secs.iter()
+                .any(|s| s.0 == o.0 && s.1.as_ref() == Some(&o.1))
+        }) {
+            return Err(RunError::Other(format!(
+                "{}: {} {} is the security's own filer",
+                job.overrides.display(),
+                o.0,
+                o.1
+            )));
+        }
+        // For the owner (O6): the securities with no `cik` spell, and every filer that passes
+        // `succession` for theirs, whatever its name.
+        let spelled: BTreeSet<&str> = preds
+            .keys()
+            .map(String::as_str)
+            .chain(ovr.iter().map(|o| o.0.as_str()))
+            .collect();
+        let successors: Vec<(String, String)> = secs
+            .iter()
+            .filter(|s| !spelled.contains(s.0.as_str()))
+            .filter_map(|s| Some((s.0.clone(), s.1.clone()?)))
+            .collect();
+        let pool = index_forms(job, today)?;
+        // The first pass names the filers whose submissions JSON the second pass scores.
+        let mut meta = HashMap::new();
+        if let Some(z) = subs.as_mut() {
+            for c in super::succession_candidates(&successors, &pool, &meta)
+                .iter()
+                .flat_map(|c| [&c.successor_cik, &c.cik])
+            {
+                let Some(b) = crate::edgar::entry(z, &format!("CIK{c}.json"))
+                    .map_err(|e| RunError::Other(e.to_string()))?
+                else {
+                    continue;
+                };
+                let v: serde_json::Value = serde_json::from_slice(&b)
+                    .map_err(|e| RunError::Other(format!("submissions CIK{c}.json: {e}")))?;
+                meta.insert(c.clone(), super::filer_meta(&v));
+            }
+        }
+        let found = super::succession_candidates(&successors, &pool, &meta);
+        let noticed = successors
+            .iter()
+            .filter(|s| {
+                pool.get(&s.1).is_some_and(|f| {
+                    f.iter()
+                        .any(|x| super::SUCCESSION_FORMS.contains(&x.0.as_str()))
+                })
+            })
+            .count();
+        println!(
+            "identity: {} reviewed predecessor filers (overrides); {noticed} securities without a cik spell whose filer filed an 8-K12B or 8-K12G3 (indexes from 2005), {} candidates for {} of them",
+            ovr.len(),
+            found.len(),
+            found.iter().map(|c| &c.figi).collect::<BTreeSet<_>>().len()
+        );
         // J4 owns the SIC columns (`quant-ingest edgar sic`): keep them across a rebuild.
         let old = lake.read_dataset("security_master", None, &[], None)?;
         let master = super::with_sic(&master, &super::sic_by_cik(&old))?;
@@ -2730,9 +3257,122 @@ pub mod run {
         lake.write_dataset("security_master", &master, lake::Mode::Replace)?;
         lake.write_dataset(
             "security_spells",
-            &super::spells_batch(&ok, &span, &preds)?,
+            &super::spells_batch(&ok, &span, &preds, &ovr, &job.quality)?,
             lake::Mode::Replace,
         )?;
+        write_candidates(&job.candidates_csv, &found, &secs, lake)?;
         Ok(s)
+    }
+
+    /// `(figi, cik, ticker)` of each row of a `security_master` batch.
+    fn securities(
+        master: &arrow::array::RecordBatch,
+    ) -> Result<Vec<(String, Option<String>, String)>, RunError> {
+        use arrow::array::Array;
+        let col = |n: &str| {
+            master
+                .column_by_name(n)
+                .map(|c| c.as_string::<i32>().clone())
+                .ok_or_else(|| RunError::Other(format!("security_master has no {n}")))
+        };
+        let (f, c, t) = (col("figi")?, col("cik")?, col("ticker")?);
+        Ok((0..master.num_rows())
+            .map(|i| {
+                (
+                    f.value(i).to_owned(),
+                    c.is_valid(i).then(|| c.value(i).to_owned()),
+                    t.value(i).to_owned(),
+                )
+            })
+            .collect())
+    }
+
+    /// CIK -> its 8-K12B/8-K12G3, Form 25/15 and report filings (all that [`super::succession`]
+    /// reads), from the landed quarterly form indexes (`quant-ingest edgar fetch`): a filer of
+    /// any name, without reading every submissions JSON.
+    // shortcut: the indexes start in 2005q1, so a notice before 2006 can miss a predecessor whose last report predates them; read those filers' submissions if one matters.
+    fn index_forms(job: &Job, today: NaiveDate) -> Result<HashMap<String, super::Forms>, RunError> {
+        let wanted: Vec<&str> = super::SUCCESSION_FORMS
+            .iter()
+            .chain(super::DEREGISTRATION_FORMS)
+            .chain(super::REPORT_FORMS)
+            .copied()
+            .collect();
+        let mut out: HashMap<String, super::Forms> = HashMap::new();
+        for (y, q) in crate::edgar::quarters((2005, 1), today) {
+            if let Some(b) = body(&job.manifest, ("sec_bulk", "form_idx", &format!("{y}q{q}")))? {
+                for l in crate::edgar::index_lines(&b, &wanted) {
+                    out.entry(l.cik).or_default().push((l.form, l.date));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Writes `found` to `path` (`predecessor_candidates.csv`; a temp file, then a rename) with
+    /// each security's ticker and its eligible days before the notice (the last `universe`).
+    fn write_candidates(
+        path: &Path,
+        found: &[super::Candidate],
+        secs: &[(String, Option<String>, String)],
+        lake: &lake::Lake,
+    ) -> Result<(), RunError> {
+        let u = lake.read_dataset("universe", Some(&["figi", "date", "eligible"]), &[], None)?;
+        let (f, d, e) = (
+            u.column(0).as_string::<i32>(),
+            u.column(1).as_primitive::<arrow::datatypes::Date32Type>(),
+            u.column(2).as_boolean(),
+        );
+        let want: BTreeSet<&str> = found.iter().map(|c| c.figi.as_str()).collect();
+        let mut days: HashMap<&str, Vec<NaiveDate>> = HashMap::new();
+        for i in (0..u.num_rows()).filter(|&i| e.value(i) && want.contains(f.value(i))) {
+            if let Some(x) = d.value_as_date(i) {
+                days.entry(f.value(i)).or_default().push(x);
+            }
+        }
+        let ticker: HashMap<&str, &str> =
+            secs.iter().map(|s| (s.0.as_str(), s.2.as_str())).collect();
+        let bad = |e: csv::Error| RunError::Other(format!("{}: {e}", path.display()));
+        let tmp = path.with_extension("csv.tmp");
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut w = csv::Writer::from_path(&tmp).map_err(bad)?;
+        w.write_record([
+            "figi",
+            "ticker",
+            "successor_cik",
+            "notice",
+            "candidate_cik",
+            "candidate_name",
+            "score",
+            "eligible_days",
+        ])
+        .map_err(bad)?;
+        for c in found {
+            let n = days
+                .get(c.figi.as_str())
+                .map_or(0, |v| v.iter().filter(|x| **x < c.notice).count());
+            w.write_record([
+                c.figi.as_str(),
+                ticker.get(c.figi.as_str()).copied().unwrap_or_default(),
+                &c.successor_cik,
+                &c.notice.to_string(),
+                &c.cik,
+                &c.name,
+                &c.score.to_string(),
+                &n.to_string(),
+            ])
+            .map_err(bad)?;
+        }
+        w.flush()?;
+        drop(w);
+        std::fs::rename(&tmp, path)?;
+        println!(
+            "identity: {} candidate rows -> {}",
+            found.len(),
+            path.display()
+        );
+        Ok(())
     }
 }
