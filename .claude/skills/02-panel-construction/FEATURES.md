@@ -60,7 +60,10 @@ dividend-adjusted, forward-chained so that it uses only events up to `t`):
 
 where `t'` is the previous bar of the ticker and `a_d` the dividend per
 share as paid on its ex-date `d`. For the usual case of consecutive bars
-this is `G[t] = rho_t * (c[t] + a_t) / c[t-1]`. Dividends are reinvested at
+this is `G[t] = rho_t * (c[t] + a_t) / c[t-1]`. With the owner's reviews
+(`config/price_reviews.toml`), a `[[drop_dividend]]` dividend leaves the sum and
+a `[[distribution]]` is one more `rho` factor (prices only, never `rho_sh`).
+Dividends are reinvested at
 the ex-date close (a convention; the vendor's own adjusted close uses the
 prior close and differs only in the second order, which the reconciliation
 gate G2 tolerates). `ret[t] = tri[t] / tri[t'] - 1` is the daily total return. It is defined

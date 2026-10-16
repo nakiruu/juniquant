@@ -1320,13 +1320,22 @@ fn jump_context(
 /// (`QUALITY-GATES.md` G2). `index` maps a FIGI to its security index.
 ///
 /// # Errors
-/// An entry without a string field it needs, a date that does not parse, a FIGI without prices,
-/// or a `ratio` that is not a positive finite number.
+/// A top-level key other than the four tables, or one of them that is not an array of tables; an
+/// entry without a string field it needs, a date that does not parse, a FIGI without prices, or a
+/// `ratio` that is not a positive finite number.
 fn apply_reviews(
     t: &toml::Table,
     index: &std::collections::HashMap<&str, u32>,
     cx: &mut ingest::gates::JumpContext,
 ) -> Result<(), String> {
+    if let Some((k, _)) = t.iter().find(|(k, v)| {
+        !["accept", "exclude", "drop_dividend", "distribution"].contains(&k.as_str())
+            || !v.is_array()
+    }) {
+        return Err(format!(
+            "`{k}` is not one of the [[accept]], [[exclude]], [[drop_dividend]] and [[distribution]] tables"
+        ));
+    }
     let entries = |key: &str| {
         t.get(key)
             .and_then(toml::Value::as_array)
@@ -3063,6 +3072,8 @@ mod tests {
                 entry("drop_dividend", "F1", "").replace("2021-11-05", "5 Nov"),
                 "5 Nov",
             ),
+            (entry("exlude", "F1", ""), "`exlude`"),
+            ("[exclude]\nfigi = \"F1\"\n".to_owned(), "`exclude`"),
         ] {
             let err = reviews_of(&text).unwrap_err();
             assert!(err.contains(why), "{err} for {text}");

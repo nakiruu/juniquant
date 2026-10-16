@@ -884,7 +884,8 @@ fn rho(splits: &[(NaiveDate, f64)], a: NaiveDate, b: NaiveDate) -> f64 {
 /// The one-bar total-return factor `G` of `FEATURES.md` §0 from bar `p` to the next bar `b`:
 /// the splits with `p.date < ex <= b.date` scale the close, and each dividend in that window
 /// is scaled by the splits up to its own ex-date. The owner's `reviews` apply: a dropped
-/// dividend is ignored, and a distribution dated in the window multiplies the factor by its ratio.
+/// dividend is ignored, and a distribution adjusts like a split row of its ratio (never the share
+/// count).
 fn one_bar_factor(
     p: &Bar,
     b: &Bar,
@@ -892,18 +893,13 @@ fn one_bar_factor(
     divs: &[(NaiveDate, f64)],
     reviews: &DayReviews,
 ) -> f64 {
+    let all = |z: NaiveDate| rho(splits, p.date, z) * rho(&reviews.distribution, p.date, z);
     let paid: f64 = divs
         .iter()
         .filter(|(ex, _)| p.date < *ex && *ex <= b.date && !reviews.drop_dividend.contains(ex))
-        .map(|(ex, a)| a * rho(splits, p.date, *ex))
+        .map(|(ex, a)| a * all(*ex))
         .sum();
-    let distributed: f64 = reviews
-        .distribution
-        .iter()
-        .filter(|(on, _)| p.date < *on && *on <= b.date)
-        .map(|(_, ratio)| ratio)
-        .product();
-    (rho(splits, p.date, b.date) * b.close + paid) / p.close * distributed
+    (all(b.date) * b.close + paid) / p.close
 }
 
 fn priced(b: &Bar) -> bool {
@@ -1268,7 +1264,7 @@ fn split_hint(cx: &JumpContext, sec: u32, d: NaiveDate, r: f64) -> String {
 /// vendor's differ by more than 5% (`|ln ours - ln vendor| > ln 1.05`): `(date, ours, vendor)`.
 /// `ours` is the factor `G` of `FEATURES.md` §0 over the `splits` and `divs` between the
 /// previous bar (exclusive) and this one, with the owner's `reviews` applied (a dropped dividend
-/// is ignored, a distribution multiplies it on the bar whose window holds its date). `vendor` is
+/// is ignored, a distribution adjusts like a split row of its ratio). `vendor` is
 /// `adj / previous adj`. Not listed: an accepted day, a day whose `adj` equals the previous one
 /// (a frozen vendor series), and a day without a positive close and `adj` on both bars.
 /// Eligibility and rejected bars are the caller's.
@@ -2671,6 +2667,19 @@ mod tests {
             ),
             vec![(d("2024-01-08"), 1.0, 1.5)],
             "(2 x 45 + 10) / 100, not (2 x 45 + 2 x 10) / 100"
+        );
+        assert_eq!(
+            day_mismatches(
+                &bars,
+                &[],
+                &[(d("2024-01-06"), 10.0)],
+                &DayReviews {
+                    distribution: vec![(d("2024-01-08"), 2.0)],
+                    ..DayReviews::default()
+                }
+            ),
+            vec![(d("2024-01-08"), 1.0, 1.5)],
+            "a distribution is a split row: (2 x 45 + 10) / 100"
         );
     }
 
