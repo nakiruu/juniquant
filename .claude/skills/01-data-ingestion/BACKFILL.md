@@ -117,7 +117,7 @@ the next run). A permanent "no data" answer (EODHD `[]`, Yahoo `Not Found`) goes
 | `sec_api` | `CIK##########` | `submissions-YYYY-MM-DD` / `facts-YYYY-MM-DD` |
 | `fred_alfred` | series id | `vintagedates-YYYY-MM-DD`, `all_vintages-FIRST-LAST[-open][-oN]` (fetch), `all_vintages` (stage) |
 | `ishares` | `IWF` / `IWP` | `asof=YYYYMMDD` |
-| `nasdaqtrader` | `nasdaqlisted` / `otherlisted` | `latest-YYYY-MM-DD` (the ET date of the run) |
+| `nasdaqtrader` | `nasdaqlisted` / `otherlisted` | `latest-<the evening archived: the ET date, or the day before for a run before 20:00 ET>` |
 | `sec_tickers` | `company_tickers` / `company_tickers_exchange` / `cik_lookup` | `YYYY-MM-DD` |
 
 **Idempotent per-chunk steps** (each step is atomic and skippable):

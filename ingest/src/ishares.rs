@@ -264,11 +264,41 @@ pub fn batch(snap: &Snapshot, cx: &Context<'_>) -> Result<RecordBatch, arrow::er
     RecordBatch::try_new(Arc::new(schema), cols)
 }
 
+/// The FIGI map to re-stage an archived snapshot with: today's `figis` under the FIGIs the
+/// snapshot already holds (`held`, ticker -> FIGI), or `None` when `figis` resolves none of its
+/// `missing` tickers.
+#[must_use]
+pub fn refill(
+    held: &BTreeMap<String, String>,
+    missing: &[String],
+    figis: &BTreeMap<String, String>,
+) -> Option<BTreeMap<String, String>> {
+    missing.iter().any(|t| figis.contains_key(t)).then(|| {
+        let mut m = figis.clone();
+        m.extend(held.iter().map(|(t, f)| (t.clone(), f.clone())));
+        m
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing, reason = "test")]
 
     use super::*;
+
+    #[test]
+    fn refill_keeps_held_figis_and_fills_known_tickers() {
+        let map = |v: &[(&str, &str)]| -> BTreeMap<String, String> {
+            v.iter()
+                .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+                .collect()
+        };
+        let held = map(&[("AAA", "F1")]);
+        let today = map(&[("AAA", "F9"), ("BBB", "F2")]);
+        let m = refill(&held, &["BBB".to_owned()], &today).unwrap();
+        assert_eq!((m["AAA"].as_str(), m["BBB"].as_str()), ("F1", "F2"));
+        assert_eq!(refill(&held, &["CCC".to_owned()], &today), None);
+    }
 
     const FILE: &str = "\u{feff}iShares Russell 1000 Growth ETF\nFund Holdings as of,\"Oct 09, 2026\"\nInception Date,\"May 22, 2000\"\n\nTicker,Name,Sector,Asset Class,Market Value,Weight (%),Notional Value,Quantity,Price,Location,Exchange,Currency,FX Rate,Market Currency,Accrual Date\n\"NVDA\",\"NVIDIA\",\"Information Technology\",\"Equity\",\"20,081,938,647.36\",\"15.39\",\"20,081,938,647.36\",\"87,586,962.00\",\"229.28\",\"United States\",\"NASDAQ\",\"USD\",\"1.00\",\"USD\",\"-\"\n\"BRK.B\",\"BERKSHIRE HATHAWAY INC CLASS B\",\"Financials\",\"Equity\",\"1.00\",\"0.10\",\"1.00\",\"2.00\",\"500.00\",\"United States\",\"New York Stock Exchange Inc.\",\"USD\",\"1.00\",\"USD\",\"-\"\n\"UWMC-R-W\",\"UWM HOLDINGS RIGHTS WHEN ISSUED EX\",\"Financials\",\"Equity\",\"280.93\",\"0.00\",\"280.93\",\"133,777.00\",\"0.00\",\"United States\",\"NYSE\",\"USD\",\"1.00\",\"USD\",\"-\"\n\"X-Y-Z\",\"ODD TICKER CORP\",\"Financials\",\"Equity\",\"1.00\",\"0.00\",\"1.00\",\"1.00\",\"1.00\",\"United States\",\"NYSE\",\"USD\",\"1.00\",\"USD\",\"-\"\n\"RGYZ6\",\"RUSSELL1000 GRWTH MINI CME DEC 26\",\"Cash and/or Derivatives\",\"Futures\",\"0.00\",\"0.00\",\"112,625,170.00\",\"434.00\",\"5,190.10\",\"-\",\"Chicago Mercantile Exchange\",\"USD\",\"1.00\",\"USD\",\"-\"\n \nThe content contained herein is owned or licensed by BlackRock\n";
 

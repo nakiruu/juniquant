@@ -668,9 +668,10 @@ Such a chunk is a copy of the day before; the parse takes the date from the stam
 chunk id.
 
 **Landing and chunks.** Manifest source `nasdaqtrader` (`data_quality.source` `NasdaqTrader`),
-entity `nasdaqlisted` or `otherlisted`, chunk `latest-<ET date of the run>`, extension `txt`,
-dataset `listings` (`BACKFILL.md` §4). A good file stays `fetched`: nothing is staged or
-compacted, and G1 counts the source among the chunks kept raw on purpose.
+entity `nasdaqlisted` or `otherlisted`, chunk
+`latest-<the evening archived: the ET date, or the day before for a run before 20:00 ET>`,
+extension `txt`, dataset `listings` (`BACKFILL.md` §4). A good file stays `fetched`: nothing is
+staged or compacted, and G1 counts the source among the chunks kept raw on purpose.
 
 **Check before a file counts** (`listings::check`): the first line is the header above, and the
 last non-empty line is the trailer with a readable `MMDDYYYYHH:MM`. A maintenance page comes with

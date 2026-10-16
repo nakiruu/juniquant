@@ -113,17 +113,17 @@ G5 unresolved             OK   0 of 4 snapshots over 1% of rows or 0.5% of weigh
 
 ## Run it by hand
 
-> **Do not run `ishares snapshot` or `listings archive` before 21:00 ET.** Both name their chunk
-> after the New York date of the run, and a chunk that was fetched is never fetched again that
-> day. The sources regenerate their files late in the day (Nasdaq Trader at about 18:01 ET, from
-> one observation; the iShares time is not known yet), so a run before then lands yesterday's
-> file under today's id. The 21:00 run then skips it, and that day's file is lost for good,
-> because the sources serve only the latest file. Use `systemctl --user start quant-daily.service`
-> after 21:00, not the bare commands: the service loads `.env`, sets the registry path and takes
-> the job lock. The same holds for a catch-up run that `Persistent=true` starts at a boot before
-> the sources regenerate: it keeps the missed evening's file, and tonight's file is the one lost.
+> **Do not run `ishares snapshot` or `listings archive` between 20:00 and 21:00 ET.** Both name
+> their chunk after the evening they archive: the New York date of the run, or the day before for
+> a run before 20:00 ET (a boot catch-up, a retry after midnight). A chunk that was fetched is
+> never fetched again. The sources regenerate their files late in the day (Nasdaq Trader at about
+> 18:01 ET, from one observation; the iShares time is not known yet), so a run between 20:00 and
+> 21:00 can land a file not yet regenerated under that evening's id. The 21:00 run then skips it,
+> and that day's file is lost for good, because the sources serve only the latest file. Use
+> `systemctl --user start quant-daily.service`, not the bare commands: the service loads `.env`,
+> sets the registry path and takes the job lock.
 
-After 21:00 ET:
+Outside 20:00-21:00 ET:
 
 ```bash
 systemctl --user start quant-daily.service        # returns when the run has ended
@@ -148,9 +148,8 @@ flock -w 3600 /srv/quant/state/locks/jobs.lock <command>
 A rebuild still running at 21:00 then holds the timer back instead of killing either job, and
 a rebuild started during the daily job waits for it. If a rebuild outlasts the wait, the daily
 job fails (`flock` exits 1 without a message, see [Logs](#logs)). Start the service once the
-rebuild has ended, but only if it is still before midnight ET: after midnight the run files the
-missed evening's files under the new date's chunk id, and the 21:00 run of that date then skips
-them (see the warning under [Run it by hand](#run-it-by-hand)).
+rebuild has ended, before 20:00 ET the next day: until then the run files the missed evening's
+files under that evening's chunk id (see the warning under [Run it by hand](#run-it-by-hand)).
 
 ## Before a panel build
 

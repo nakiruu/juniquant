@@ -461,6 +461,12 @@ fn load_figis(lake: &lake::Lake) -> Result<std::collections::BTreeMap<String, St
         .collect())
 }
 
+/// The evening a `latest-<day>` chunk archives: a run before 20:00 ET (a boot catch-up, a retry
+/// after midnight) belongs to the previous evening, so that day's 21:00 run still fetches its file.
+fn archive_day(t: chrono::DateTime<Utc>) -> NaiveDate {
+    (eodhd::eastern(t) - chrono::Duration::hours(20)).date()
+}
+
 /// W8: land today's IWF and IWP holdings files, stage them, compact `etf_holdings`.
 ///
 /// Both funds are tried. A fund that is not fetched or does not parse (a 200 HTML page) is
@@ -474,7 +480,6 @@ fn ishares_snapshot() -> Result<(), String> {
         paths,
         lake,
         manifest,
-        today,
         quality,
         ..
     } = setup("ishares")?;
@@ -506,7 +511,7 @@ fn ishares_snapshot() -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let chunk = format!("latest-{today}");
+    let chunk = format!("latest-{}", archive_day(Utc::now()));
     // Both funds are tried; the run fails at the end if either is missing.
     let mut failed: Vec<String> = Vec::new();
     for (etf, id, slug) in ishares::FUNDS {
@@ -565,8 +570,8 @@ fn ishares_snapshot() -> Result<(), String> {
             &batch,
         )
         .map_err(|e| e.to_string())?;
-        // Today's good file closes the earlier days that failed: they are never retried, and G1
-        // would fail on them from now on.
+        // Today's good file closes the earlier days that failed or were interrupted: they are never
+        // retried, and G1 would fail on them from now on.
         manifest
             .supersede_failed("ishares", etf, &chunk)
             .map_err(|e| e.to_string())?;
@@ -575,6 +580,87 @@ fn ishares_snapshot() -> Result<(), String> {
             snap.snapshot_date,
             batch.num_rows(),
             snap.dropped
+        );
+    }
+    // An archived snapshot keeps the FIGIs it was staged with: re-stage one whose missing tickers
+    // security_master now knows, so that G5 and the universe heal after an identity refresh.
+    // shortcut: a ticker another issuer has taken since the snapshot resolves to that issuer;
+    // check the ticker's dates once security_master keeps ticker history.
+    // (ETF, as-of date) -> (ticker -> FIGI held, tickers without a FIGI).
+    let mut gaps = std::collections::BTreeMap::<
+        _,
+        (std::collections::BTreeMap<String, String>, Vec<String>),
+    >::new();
+    {
+        use arrow::array::{Array, AsArray};
+        let h = lake
+            .read_dataset(
+                "etf_holdings",
+                Some(&["etf", "snapshot_date", "ticker", "figi"]),
+                &[],
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        let (e, d) = (
+            h.column(0).as_string::<i32>(),
+            h.column(1).as_primitive::<arrow::datatypes::Date32Type>(),
+        );
+        let (t, f) = (
+            h.column(2).as_string::<i32>(),
+            h.column(3).as_string::<i32>(),
+        );
+        for i in 0..h.num_rows() {
+            let g = gaps
+                .entry((e.value(i).to_owned(), from_days(d.value(i))))
+                .or_default();
+            if f.is_valid(i) {
+                g.0.insert(t.value(i).to_owned(), f.value(i).to_owned());
+            } else {
+                g.1.push(t.value(i).to_owned());
+            }
+        }
+    }
+    for c in manifest.chunks().map_err(|e| e.to_string())? {
+        if c.source != "ishares" || c.status != ingest::infra::manifest::Status::Compacted {
+            continue;
+        }
+        let key = ("ishares", c.entity.as_str(), c.chunk.as_str());
+        let Some((path, sha, at)) = manifest.landed(key).map_err(|e| e.to_string())? else {
+            continue;
+        };
+        let body =
+            ingest::infra::landing::read(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
+        let Ok(snap) = ishares::parse(&body) else {
+            continue;
+        };
+        let Some(m) = gaps
+            .get(&(c.entity.clone(), snap.snapshot_date))
+            .and_then(|(held, missing)| ishares::refill(held, missing, &figis))
+        else {
+            continue;
+        };
+        let cx = ishares::Context {
+            etf: &c.entity,
+            available_date: cal
+                .next_trading_day(snap.snapshot_date)
+                .map_err(|e| e.to_string())?,
+            fetched_at: at,
+            raw_sha256: &sha,
+            figis: &m,
+        };
+        let batch = ishares::batch(&snap, &cx).map_err(|e| e.to_string())?;
+        ingest::infra::stage::write_stage(
+            &paths.stage,
+            &manifest,
+            "etf_holdings",
+            key,
+            ishares::PARSE_VERSION,
+            &batch,
+        )
+        .map_err(|e| e.to_string())?;
+        println!(
+            "ishares: {} {} re-staged with FIGIs found since",
+            c.entity, snap.snapshot_date
         );
     }
     let c =
@@ -604,7 +690,6 @@ fn listings_archive() -> Result<(), String> {
         paths,
         lake,
         manifest,
-        today,
         quality,
         ..
     } = setup("listings")?;
@@ -620,7 +705,7 @@ fn listings_archive() -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    let chunk = format!("latest-{today}");
+    let chunk = format!("latest-{}", archive_day(Utc::now()));
     let failed = rt.block_on(archive_listings(
         &fetcher,
         &manifest,
@@ -672,8 +757,8 @@ async fn archive_listings(
             ingest::infra::landing::read(std::path::Path::new(&path)).map_err(|e| e.to_string())?;
         match ingest::listings::check(kind, &body) {
             Ok(created) => {
-                // Today's good file closes the earlier days that failed: they are never retried,
-                // and G1 would fail on them from now on.
+                // Today's good file closes the earlier days that failed or were interrupted: they
+                // are never retried, and G1 would fail on them from now on.
                 manifest
                     .supersede_failed(fetcher.spec.id, kind, chunk)
                     .map_err(|e| e.to_string())?;
@@ -1781,6 +1866,9 @@ fn gates(rest: &[&str]) -> Result<(), String> {
             m.column(1).as_string::<i32>(),
             m.column(2).as_string::<i32>(),
         );
+        // shortcut: one latest last bar per name key, so a key two CIK-less securities share can
+        // hide the older one's match inside the Form 25 window (0 today, R15); keep a
+        // Vec<NaiveDate> per key if G8 ever gates.
         let mut by_name: HashMap<String, NaiveDate> = HashMap::new();
         for i in (0..m.num_rows()).filter(|&i| !cik.is_valid(i)) {
             if let Some(d) = last.get(figi.value(i)) {
@@ -2856,7 +2944,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    use super::{apply_reviews, archive_listings, g5_chunks, reject_body};
+    use super::{apply_reviews, archive_day, archive_listings, g5_chunks, reject_body};
 
     fn row(source: &str, entity: &str, chunk: &str, status: Status) -> ChunkRow {
         ChunkRow {
@@ -2869,6 +2957,19 @@ mod tests {
             stage_path: None,
             stage_sha256: None,
         }
+    }
+
+    #[test]
+    fn archive_day_gives_a_morning_run_the_previous_evening() {
+        let at = |s: &str| archive_day(s.parse().unwrap());
+        let d = |y, m, n| NaiveDate::from_ymd_opt(y, m, n).unwrap();
+        // A boot catch-up at 08:00 EDT on Thursday archives Wednesday evening.
+        assert_eq!(at("2026-10-22T12:00:00Z"), d(2026, 10, 21));
+        // The 21:00 EDT timer run, and one after a flock wait past midnight.
+        assert_eq!(at("2026-10-23T01:00:07Z"), d(2026, 10, 22));
+        assert_eq!(at("2026-10-23T04:30:00Z"), d(2026, 10, 22));
+        // 21:00 EDT on the spring-forward Sunday is still that day.
+        assert_eq!(at("2027-03-15T01:00:00Z"), d(2027, 3, 14));
     }
 
     #[test]

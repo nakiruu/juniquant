@@ -521,8 +521,9 @@ impl Manifest {
         Ok(n > 0)
     }
 
-    /// A later chunk of `source` and `entity` heals the earlier ones that failed: each `failed`
-    /// chunk whose id sorts before `newer` is `gone` with reason `superseded by <newer>`, which
+    /// A later chunk of `source` and `entity` heals the earlier ones: each failed, pending or
+    /// fetching chunk (a fetch that failed, or whose run died: `reset_stale` makes it pending)
+    /// whose id sorts before `newer` is `gone` with reason `superseded by <newer>`, which
     /// G1 accepts (a `latest-<day>` chunk is never retried once the next day has its own id).
     /// `newer` itself, later chunks and other entities are untouched. Returns how many rows
     /// changed.
@@ -539,7 +540,7 @@ impl Manifest {
         let reason = format!("superseded by {newer}");
         self.db().execute(
             "UPDATE chunks SET status='gone', reason=?4, updated_at=?5
-             WHERE source=?1 AND entity=?2 AND chunk<?3 AND status='failed'",
+             WHERE source=?1 AND entity=?2 AND chunk<?3 AND status IN ('failed','pending','fetching')",
             params![source, entity, newer, reason, now()],
         )
     }
@@ -632,6 +633,12 @@ mod tests {
         fail("IWF", "latest-2026-10-28");
         fail("IWP", "latest-2026-10-28");
         fail("IWF", "latest-2026-10-30");
+        // A run that died mid-fetch: reset_stale made 10-25 pending, and 10-26 is still fetching.
+        m.begin_fetch(("ishares", "IWF", "latest-2026-10-25"))
+            .unwrap();
+        m.reset_stale(Duration::seconds(-1)).unwrap();
+        m.begin_fetch(("ishares", "IWF", "latest-2026-10-26"))
+            .unwrap();
         let good = ("ishares", "IWF", "latest-2026-10-29");
         m.begin_fetch(good).unwrap();
         let landed = Landed {
@@ -648,8 +655,10 @@ mod tests {
         assert_eq!(
             m.supersede_failed("ishares", "IWF", "latest-2026-10-29")
                 .unwrap(),
-            2
+            4
         );
+        assert_eq!(status("IWF", "latest-2026-10-25"), Some(Status::Gone));
+        assert_eq!(status("IWF", "latest-2026-10-26"), Some(Status::Gone));
         assert_eq!(status("IWF", "latest-2026-10-27"), Some(Status::Gone));
         assert_eq!(status("IWF", "latest-2026-10-28"), Some(Status::Gone));
         assert_eq!(status("IWF", "latest-2026-10-29"), Some(Status::Compacted));
