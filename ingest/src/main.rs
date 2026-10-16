@@ -283,7 +283,9 @@ fn setup(mode: &str) -> Result<Setup, String> {
     })
 }
 
-/// The `--offline DATE` value: the date of the landed EODHD symbol lists to re-parse from.
+/// The `--offline DATE` value: the date of the landed EODHD symbol lists to re-parse from. DATE
+/// must be a day an identity run fetched (2026-10-11 today): a ticker map, name list or OpenFIGI
+/// batch not landed for it stops the run before it writes.
 fn lists_date(v: &str) -> Result<NaiveDate, String> {
     NaiveDate::parse_from_str(v, "%Y-%m-%d").map_err(|e| format!("--offline {v:?}: {e}"))
 }

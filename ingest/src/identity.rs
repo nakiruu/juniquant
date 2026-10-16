@@ -1201,7 +1201,8 @@ pub fn master_batch(
 /// An issuer's `(sic, sic_description, sic_asof)` (J4).
 pub type Sic = (Option<String>, Option<String>, Option<NaiveDate>);
 
-/// The SIC columns of a `security_master` batch, by CIK (rows without a CIK or SIC skipped).
+/// The SIC columns of a `security_master` batch, by CIK (rows without a CIK, or with neither a
+/// SIC nor a `sic_asof`, skipped: a filer stamped blank by `edgar sic` keeps its stamp).
 #[must_use]
 pub fn sic_by_cik(master: &RecordBatch) -> BTreeMap<String, Sic> {
     use arrow::array::{Array, AsArray};
@@ -1219,7 +1220,9 @@ pub fn sic_by_cik(master: &RecordBatch) -> BTreeMap<String, Sic> {
         .map(|c| c.as_primitive::<arrow::datatypes::Date32Type>().clone());
     let get = |a: &StringArray, i| a.is_valid(i).then(|| a.value(i).to_owned());
     (0..master.num_rows())
-        .filter(|&i| cik.is_valid(i) && sic.is_valid(i))
+        .filter(|&i| {
+            cik.is_valid(i) && (sic.is_valid(i) || asof.as_ref().is_some_and(|a| a.is_valid(i)))
+        })
         .map(|i| {
             let d = asof
                 .as_ref()
@@ -2355,6 +2358,12 @@ mod tests {
         let with = with_sic(&m, &sic).unwrap();
         assert_eq!(col(&with, "sic"), [Some("2800".into())]);
         assert_eq!(sic_by_cik(&with), sic, "SIC survives a rebuild by CIK");
+        let blank = BTreeMap::from([("0000000001".to_owned(), (None, None, asof))]);
+        assert_eq!(
+            sic_by_cik(&with_sic(&m, &blank).unwrap()),
+            blank,
+            "a blank SIC keeps its sic_asof"
+        );
         assert_eq!(col(&with_sic(&m, &BTreeMap::new()).unwrap(), "sic"), [None]);
         let m = master_batch(
             &ok,
@@ -3009,7 +3018,10 @@ pub mod run {
                 job.figi.post(&r, &request).await?,
                 Outcome::Failed(_) | Outcome::Gone(_)
             ) {
-                continue;
+                // Read as empty, a batch never answered would drop its securities from the master.
+                return Err(RunError::Other(format!(
+                    "OpenFIGI {id_type} batch {chunk} is not landed (see data_quality)"
+                )));
             }
             if let Some(b) = body(&job.manifest, (job.figi.spec.id, &entity, &chunk))? {
                 for (v, f) in chunk_values.iter().zip(super::parse_mapping(&b)) {
@@ -3055,6 +3067,10 @@ pub mod run {
                     out.entry(t).or_insert_with(|| format!("{cik:010}"));
                 }
             }
+        } else {
+            return Err(RunError::Other(format!(
+                "SEC {chunk} is not landed (see data_quality)"
+            )));
         }
         Ok(out)
     }
@@ -3075,7 +3091,9 @@ pub mod run {
         job.sec.fetch(&r).await?;
         let text = body(&job.manifest, (job.sec.spec.id, "cik_lookup", &chunk))?
             .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
+            .ok_or_else(|| {
+                RunError::Other(format!("SEC {chunk} is not landed (see data_quality)"))
+            })?;
         Ok((super::cik_candidates(&text), super::exact_candidates(&text)))
     }
 
@@ -3402,13 +3420,11 @@ pub mod run {
         let old = lake.read_dataset("security_master", None, &[], None)?;
         let master = super::with_sic(&master, &super::sic_by_cik(&old))?;
         s.securities = master.num_rows();
-        lake.write_dataset("security_master", &master, lake::Mode::Replace)?;
-        lake.write_dataset(
-            "security_spells",
-            &super::spells_batch(&ok, &span, &preds, &ovr, &job.quality)?,
-            lake::Mode::Replace,
-        )?;
+        // Everything that can fail runs before the two writes.
+        let spells = super::spells_batch(&ok, &span, &preds, &ovr, &job.quality)?;
         write_candidates(&job.candidates_csv, &found, &secs, lake)?;
+        lake.write_dataset("security_master", &master, lake::Mode::Replace)?;
+        lake.write_dataset("security_spells", &spells, lake::Mode::Replace)?;
         Ok(s)
     }
 
@@ -3538,5 +3554,60 @@ pub mod run {
             path.display()
         );
         Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::unwrap_used, reason = "tests")]
+    mod tests {
+        use super::*;
+        use crate::infra::SourceSpec;
+
+        /// An offline run for a day whose SEC files and OpenFIGI batches were never landed stops
+        /// before it writes, never reads them as empty (4.3 q7).
+        #[tokio::test]
+        async fn lookups_that_were_never_landed_stop_the_run() {
+            let dir = tempfile::TempDir::new().unwrap();
+            let day = NaiveDate::from_ymd_opt(2026, 10, 12).unwrap();
+            let manifest = std::sync::Arc::new(Manifest::open(&dir.path().join("m.db")).unwrap());
+            let quality = QualityLog::new("test", day);
+            let offline = |spec| {
+                let raw = dir.path().join("raw");
+                let mut f =
+                    Fetcher::new(spec, "test", manifest.clone(), raw, quality.clone()).unwrap();
+                f.set_offline();
+                f
+            };
+            let job = Job {
+                eodhd: crate::eodhd::run::Ctx {
+                    fetcher: offline(SourceSpec::EODHD),
+                    manifest: manifest.clone(),
+                    stage: dir.path().join("stage"),
+                    key: String::new(),
+                    from: day,
+                    quality: quality.clone(),
+                    base: String::new(),
+                    figis: BTreeMap::new(),
+                    cal: calendar::Calendar::rules_only(),
+                },
+                sec: offline(SourceSpec::SEC_13F),
+                figi: offline(SourceSpec::OPENFIGI),
+                batch: 100,
+                manifest: manifest.clone(),
+                quality: quality.clone(),
+                first_quarter: (2026, 4),
+                last_quarter: None,
+                keyless_limit: None,
+                submissions: None,
+                overrides: dir.path().join("identifier_overrides.csv"),
+                candidates_csv: dir.path().join("predecessor_candidates.csv"),
+            };
+            assert!(
+                map(&job, "ID_ISIN", &["US78462F1030".into()])
+                    .await
+                    .is_err()
+            );
+            assert!(ciks(&job, day).await.is_err());
+            assert!(cik_names(&job, day).await.is_err());
+        }
     }
 }

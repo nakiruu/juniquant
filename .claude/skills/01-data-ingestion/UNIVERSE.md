@@ -192,7 +192,9 @@ of the zip's date); `eligible_days` counts the eligible universe days from 2011-
 both the notice and the security's first fundamentals row: the days a predecessor could fill.
 An accepted row is copied to the overrides file with `to_date` the day before the
 notice. `--offline DATE` sends no request at all: OpenFIGI and the SEC also answer from the
-landing zone, the SEC's dated files as landed for DATE.
+landing zone, the SEC's dated files as landed for DATE. DATE must be a day an identity run
+fetched (2026-10-11 today): a ticker map, name list or OpenFIGI batch not landed for it stops
+the run before it writes.
 
 **Amended 2026-10-13 (gate G7, the CIK half of D17).** An audit of the stale eligible days
 found three faults in rule 3, fixed in J4a:
