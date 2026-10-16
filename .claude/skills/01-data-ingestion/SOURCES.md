@@ -339,9 +339,15 @@ Rows are built per accession of form `10-K`, `10-Q`, `10-K/A`, `10-Q/A`
    its own: **`Q4 = FY - YTD3`** (equivalently `FY - Q1 - Q2 - Q3`). The
    earlier-period figures are taken as known at this filing's `filing_date`
    (the latest fact for that period with `filed <= filing_date`; on one
-   filing day a 10-K or 10-Q figure wins over an 8-K, proxy or 6-K one). Derived
+   filing day a 10-K or 10-Q figure wins over an 8-K or 6-K one). Proxy
+   statements (`DEF 14A` and the other 14A and 14C forms) are not read: their
+   pay-versus-performance tables restate a year, often in thousands. Derived
    discrete quarters are internal; the `fundamentals` row for a 10-K holds
-   the fiscal year, not Q4.
+   the fiscal year, not Q4. A filer on a 12-12-12-16-week calendar (KR, COST,
+   PEP) has 16-week quarters: a 101-120-day value counts as a quarter only when
+   neither the 80-100-day value nor a derived one exists, a derived quarter may
+   subtract a figure ending 111-120 days earlier when none ends 70-110 days
+   earlier, and the TTM (item 5) takes quarter ends 71-121 days apart.
 5. **TTM** (`revenue_ttm`, `net_income_ttm`, `operating_cash_flow_ttm`,
    `gross_profit_ttm`, `ebit_ttm`): for a 10-K row, the fiscal-year value;
    for a 10-Q row, the sum of the four most recent discrete quarters ending
@@ -358,8 +364,10 @@ Rows are built per accession of form `10-K`, `10-Q`, `10-K/A`, `10-Q/A`
    tagged `Revenues` in the 10-K less nine months tagged otherwise in the
    10-Qs). A stitched revenue quarter that would come out negative (a
    component's or a shell's year less another tag's nine months, a recast
-   year less the original nine months) is not derived, so that TTM is null;
-   a positive one is kept, with any difference of basis between its two
+   year less the original nine months) is not derived: its longer cumulative
+   figure is dropped, so that quarter and the next one derived from that figure
+   are both missing, and every TTM through either is null. Any other positive
+   stitched quarter is kept, with any difference of basis between its two
    figures. A successor filer's TTM (a security whose filer changed CIK, a
    `cik` spell in `security_spells`) also reads its predecessor filer's facts
    filed up to the predecessor's spell end. The successor's own facts filed
@@ -401,8 +409,9 @@ Rows are built per accession of form `10-K`, `10-Q`, `10-K/A`, `10-Q/A`
    the later TTM and prior-period computations. The earliest `filed` per
    fact is the as-first-reported value and is the one in the original row.
 
-**Tag candidates** (first non-null wins; the winning tag is recorded in
-`tag_used`):
+**Tag candidates** (first non-null wins, but `revenues` takes the first
+nonzero, else the first non-null: a stray 0 under `Revenues` must not hide
+another tag's figure; the winning tag is recorded in `tag_used`):
 
 | Field | Candidate tags, in order |
 |---|---|

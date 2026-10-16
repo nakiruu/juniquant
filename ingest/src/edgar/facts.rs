@@ -9,7 +9,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::Value;
 
 /// Bumped when the parser's output changes.
-pub const PARSE_VERSION: &str = "4";
+pub const PARSE_VERSION: &str = "5";
 
 /// One filing from `submissions`.
 #[derive(Debug, Clone, PartialEq)]
@@ -104,7 +104,8 @@ pub struct Fact {
     pub fp: Option<String>,
 }
 
-/// Flow fields and their candidate tags, first non-null wins (`SOURCES.md` tag table).
+/// Flow fields and their candidate tags, first non-null wins, but for revenues the first nonzero
+/// (`SOURCES.md` tag table).
 const FLOWS: &[(&str, &[&str])] = &[
     (
         "revenues",
@@ -192,6 +193,12 @@ pub fn parse_facts(body: &Value) -> Facts {
             let mut v: Vec<(Fact, bool)> = list
                 .iter()
                 .filter_map(|f| {
+                    let form = f.get("form").and_then(Value::as_str).unwrap_or_default();
+                    // A proxy's pay-versus-performance table restates a year, often in thousands
+                    // (MDT's DEF 14A of 2026-08-17: 4,801 for 4,801M).
+                    if form.contains("14A") || form.contains("14C") {
+                        return None;
+                    }
                     let fact = Fact {
                         start: date(f.get("start")),
                         end: date(f.get("end"))?,
@@ -204,12 +211,15 @@ pub fn parse_facts(body: &Value) -> Facts {
                             .and_then(|y| i32::try_from(y).ok()),
                         fp: f.get("fp").and_then(Value::as_str).map(str::to_owned),
                     };
-                    let periodic = f.get("form").and_then(Value::as_str).and_then(form_type);
-                    Some((fact, periodic.is_some()))
+                    Some((fact, form_type(form).is_some()))
                 })
                 .collect();
             // On one filing day a periodic report's figure comes last, so a view takes it over
-            // an 8-K's, a proxy's or a 6-K's filed that day (PNFP 2026-03-02).
+            // an 8-K's or a 6-K's filed that day (PNFP 2026-03-02).
+            // shortcut: a de-SPAC files the shell's last 10-Q and the operating company's Super
+            // 8-K/A on one day; the shell's figure then wins (own OCF wrong on SOUN 2022-08-15,
+            // IMXI 2018-11-13, STEM 2021-08-11, 0 eligible days); upgrade with a shell exception
+            // if such rows matter.
             v.sort_by_key(|(f, periodic)| (f.filed, *periodic));
             out.insert(key, v.into_iter().map(|(f, _)| f).collect());
         }
@@ -301,35 +311,47 @@ fn view(facts: &[Fact], asof: NaiveDate) -> BTreeMap<(NaiveDate, NaiveDate), f64
 }
 
 /// The discrete quarter ending at `e`: reported directly (80-100 days), or a cumulative value
-/// minus the previous cumulative with the same start (YTD2 - Q1, YTD3 - YTD2, FY - YTD3).
+/// minus the previous cumulative with the same start (YTD2 - Q1, YTD3 - YTD2, FY - YTD3), else
+/// reported directly over 101-120 days. A 16-week quarter (12-12-12-16-week calendars: KR, COST)
+/// comes last, so a 113-day acquisition stub never beats a derived Q4 (SPWH's FY2019).
 fn quarter(v: &BTreeMap<(NaiveDate, NaiveDate), f64>, e: NaiveDate) -> Option<(f64, i64)> {
     let ending = || v.iter().filter(move |((_, en), _)| *en == e);
-    if let Some(((s, _), x)) = ending().find(|((s, _), _)| (80..=100).contains(&days(e, *s))) {
-        return Some((*x, days(e, *s)));
-    }
-    ending()
-        .filter(|((s, _), _)| days(e, *s) > 100)
-        .find_map(|((s, _), x)| shorter(v, *s, e).map(|(e2, y)| (x - y, days(e, e2))))
+    let direct = |d: std::ops::RangeInclusive<i64>| {
+        ending()
+            .find(|((s, _), _)| d.contains(&days(e, *s)))
+            .map(|((s, _), x)| (*x, days(e, *s)))
+    };
+    direct(80..=100)
+        .or_else(|| {
+            ending()
+                .filter(|((s, _), _)| days(e, *s) > 100)
+                .find_map(|((s, _), x)| shorter(v, *s, e).map(|(e2, y)| (x - y, days(e, e2))))
+        })
+        .or_else(|| direct(101..=120))
 }
 
 /// The cumulative value [`quarter`] subtracts from the one over `(s, e)`: the first with the same
-/// start that ends 70-110 days earlier, as `(end, value)`.
+/// start that ends 70-110 days earlier, else 111-120 days earlier (a 16-week quarter), as
+/// `(end, value)`.
 fn shorter(
     v: &BTreeMap<(NaiveDate, NaiveDate), f64>,
     s: NaiveDate,
     e: NaiveDate,
 ) -> Option<(NaiveDate, f64)> {
-    v.iter()
-        .find(|((s2, e2), _)| *s2 == s && (70..=110).contains(&days(e, *e2)))
-        .map(|((_, e2), y)| (*e2, *y))
+    let find = |d: std::ops::RangeInclusive<i64>| {
+        v.iter()
+            .find(|((s2, e2), _)| *s2 == s && d.contains(&days(e, *e2)))
+            .map(|((_, e2), y)| (*e2, *y))
+    };
+    find(70..=110).or_else(|| find(111..=120))
 }
 
 /// Drops each cumulative revenue value that starts on or before `through` and is below the
 /// shorter one [`quarter`] would subtract from it: that quarter would be negative, which revenue
 /// is not (a component's year less the total's nine months, a shell's zero year less its
 /// successor's, a recast year less the original nine months, a successor's year less its
-/// predecessor's nine months in another basis). The quarter, and a TTM through it, is then
-/// missing.
+/// predecessor's nine months in another basis). The quarter, the next one derived from the
+/// dropped value, and a TTM through either, are then missing.
 fn drop_negative_quarters(v: &mut BTreeMap<(NaiveDate, NaiveDate), f64>, through: NaiveDate) {
     let bad: Vec<_> = v
         .iter()
@@ -349,10 +371,11 @@ fn drop_negative_quarters(v: &mut BTreeMap<(NaiveDate, NaiveDate), f64>, through
 /// tags (ASC 606) holds its quarters under both; the tags are never added.
 ///
 /// shortcut: a derived quarter can take its two cumulative values from two tags, which can differ
-/// in basis, concept or entity; for revenue a negative quarter is dropped
-/// ([`drop_negative_quarters`]), a positive one is kept and carries the difference (a recast year
-/// less the original nine months). Upgrade by deriving each quarter inside one tag if stitched
-/// TTMs must be exact; a 10-K tagged `Revenues` over 10-Qs tagged otherwise then loses its Q4.
+/// in basis, concept or entity; for revenue a negative quarter's cumulative value is dropped
+/// ([`drop_negative_quarters`]), and with it the next quarter derived from it; any other positive
+/// one is kept and carries the difference (a recast year less the original nine months). Upgrade
+/// by deriving each quarter inside one tag if stitched TTMs must be exact; a 10-K tagged
+/// `Revenues` over 10-Qs tagged otherwise then loses its Q4.
 fn merged_view(
     facts: &Facts,
     tags: &[&str],
@@ -372,8 +395,9 @@ fn merged_view(
     out
 }
 
-/// Sum of the four consecutive discrete quarters ending at `pe` (ends three months apart, give
-/// or take 20 days), from the values in `v`.
+/// Sum of the four consecutive discrete quarters ending at `pe` (ends 71-121 days apart, the
+/// nearest to 91: three months give or take 20 days, or a 16-week quarter), from the values in
+/// `v`.
 fn ttm_of(v: &BTreeMap<(NaiveDate, NaiveDate), f64>, pe: NaiveDate) -> Option<f64> {
     let mut ends: Vec<NaiveDate> = v.keys().map(|(_, e)| *e).collect();
     ends.dedup();
@@ -382,7 +406,7 @@ fn ttm_of(v: &BTreeMap<(NaiveDate, NaiveDate), f64>, pe: NaiveDate) -> Option<f6
         if i > 0 {
             e = *ends
                 .iter()
-                .filter(|x| (71..=111).contains(&days(e, **x)))
+                .filter(|x| (71..=121).contains(&days(e, **x)))
                 .min_by_key(|x| (days(e, **x) - 91).abs())?;
         }
         sum += quarter(v, e)?.0;
@@ -392,34 +416,32 @@ fn ttm_of(v: &BTreeMap<(NaiveDate, NaiveDate), f64>, pe: NaiveDate) -> Option<f6
 
 /// The primary flow value of a filing: the fiscal year for a 10-K (350-380 days), the discrete
 /// quarter for a 10-Q, from the accession's own facts (a derived quarter subtracts the prior
-/// cumulative value known at the filing date). Returns `(value, duration_days)`.
+/// cumulative value known at the filing date), in [`quarter`]'s order. Returns
+/// `(value, duration_days)`.
 fn primary_flow(facts: &[Fact], f: &Filing, pe: NaiveDate, annual: bool) -> Option<(f64, i64)> {
     let own: BTreeMap<(NaiveDate, NaiveDate), f64> = facts
         .iter()
         .filter(|x| x.accn == f.accession && x.end == pe)
         .filter_map(|x| Some(((x.start?, x.end), x.val)))
         .collect();
+    let direct = |d: std::ops::RangeInclusive<i64>| {
+        own.iter()
+            .find(|((s, _), _)| d.contains(&days(pe, *s)))
+            .map(|((s, _), x)| (*x, days(pe, *s)))
+    };
     if annual {
-        return own
-            .iter()
-            .find(|((s, _), _)| (350..=380).contains(&days(pe, *s)))
-            .map(|((s, _), x)| (*x, days(pe, *s)));
+        return direct(350..=380);
     }
-    if let Some(q) = own
-        .iter()
-        .find(|((s, _), _)| (80..=100).contains(&days(pe, *s)))
-    {
-        return Some((*q.1, days(pe, q.0.0)));
-    }
-    let known = view(facts, f.filing_date);
-    own.iter()
-        .filter(|((s, _), _)| days(pe, *s) > 100)
-        .find_map(|((s, _), x)| {
-            known
-                .iter()
-                .find(|((s2, e2), _)| s2 == s && (70..=110).contains(&days(pe, *e2)))
-                .map(|((_, e2), y)| (x - y, days(pe, *e2)))
+    direct(80..=100)
+        .or_else(|| {
+            let known = view(facts, f.filing_date);
+            own.iter()
+                .filter(|((s, _), _)| days(pe, *s) > 100)
+                .find_map(|((s, _), x)| {
+                    shorter(&known, *s, pe).map(|(e2, y)| (x - y, days(pe, e2)))
+                })
         })
+        .or_else(|| direct(101..=120))
 }
 
 fn instant(facts: &Facts, tag: &str, f: &Filing, pe: NaiveDate) -> Option<f64> {
@@ -523,9 +545,21 @@ pub fn rows(
         };
         for (field, tags) in FLOWS {
             let revenue = *field == "revenues";
-            if let Some((t, (x, d, tt))) =
-                tags.iter().find_map(|t| flow(t, revenue).map(|v| (*t, v)))
-            {
+            let first = |nonzero: bool| {
+                tags.iter().find_map(|t| {
+                    flow(t, revenue)
+                        .filter(|v| !nonzero || v.0 != 0.0)
+                        .map(|v| (*t, v))
+                })
+            };
+            // A stray revenue 0 under a higher tag must not win the row (FLS, ALK); a net income
+            // of 0 is real, so the other fields keep the first tag with a value.
+            let winner = if revenue {
+                first(true).or_else(|| first(false))
+            } else {
+                first(false)
+            };
+            if let Some((t, (x, d, tt))) = winner {
                 // The winning tag alone may lack four quarters (a tag switch): then take them from
                 // the field's tags, one tag per period, and no revenue quarter below zero.
                 let tt = tt.or_else(|| {
@@ -1267,5 +1301,129 @@ mod tests {
         let mut own = q4_loss(NEW);
         own.push((NEW, "2018-01-01", "2018-03-31", 130.0, "2018-05-01"));
         assert_eq!(q1_2018(&own).ttm.get("revenues"), Some(&330.0));
+    }
+
+    #[test]
+    fn a_zero_revenue_tag_never_wins_the_row() {
+        // ALK's 10-K: `Revenues` 0 next to `SalesRevenueNet` 7,933 for the year.
+        let facts = facts_of(&[
+            ("Revenues", "2017-01-01", "2017-12-31", 0.0, "2018-02-15"),
+            (OLD, "2017-01-01", "2017-12-31", 7933.0, "2018-02-15"),
+        ]);
+        let k = filings(&json!({
+            "accessionNumber": ["a-2018-02-15"],
+            "filingDate": ["2018-02-15"],
+            "reportDate": ["2017-12-31"],
+            "acceptanceDateTime": [""],
+            "form": ["10-K"],
+        }));
+        let (r, _) = rows(&k, &facts, &facts, None, d("2026-01-01"));
+        assert_eq!(
+            (r[0].values["revenues"], r[0].ttm["revenues"]),
+            (7933.0, 7933.0)
+        );
+        assert_eq!(r[0].tag_used["revenues"], OLD);
+        // FLS's 10-Qs: `Revenues` is 0 for every period, the ASC 606 tag holds the figures.
+        let mut facts: Vec<Rev> = y2017("Revenues")
+            .into_iter()
+            .map(|(t, s, e, _, f)| (t, s, e, 0.0, f))
+            .collect();
+        facts.push(("Revenues", "2018-01-01", "2018-03-31", 0.0, "2018-05-01"));
+        facts.extend(y2017(NEW));
+        facts.push((NEW, "2018-01-01", "2018-03-31", 130.0, "2018-05-01"));
+        let r = q1_2018(&facts);
+        assert_eq!(
+            (r.values["revenues"], r.ttm.get("revenues")),
+            (130.0, Some(&460.0))
+        );
+    }
+
+    #[test]
+    fn proxy_figures_never_enter_a_ttm() {
+        // MDT's shape: the DEF 14A of 2026-08-17 restates the year in thousands (4,801), and the
+        // next 10-Q would derive Q4 as 4,801 less nine months of 3,557M.
+        let fact = |start: &str, end: &str, val: f64, filed: &str, form: &str| {
+            json!({
+                "start": start, "end": end, "val": val, "accn": format!("a-{filed}"),
+                "filed": filed, "form": form,
+            })
+        };
+        let facts = parse_facts(&json!({"facts": {"us-gaap": {"NetIncomeLoss": {"units": {
+            "USD": [
+                fact("2025-07-26", "2025-10-24", 1_374e6, "2025-11-25", "10-Q"),
+                fact("2025-10-25", "2026-01-23", 1_143e6, "2026-02-17", "10-Q"),
+                fact("2025-04-26", "2026-01-23", 3_557e6, "2026-02-17", "10-Q"),
+                fact("2025-04-26", "2026-04-24", 4_801e6, "2026-06-18", "10-K"),
+                fact("2025-04-26", "2026-04-24", 4801.0, "2026-08-17", "DEF 14A"),
+                fact("2026-04-25", "2026-07-24", 1_470e6, "2026-09-03", "10-Q"),
+            ],
+        }}}}}));
+        let (r, _) = rows(
+            &one_10q("2026-09-03", "2026-07-24"),
+            &facts,
+            &facts,
+            None,
+            d("2027-01-01"),
+        );
+        // 1,470M + (4,801M - 3,557M) + 1,143M + 1,374M.
+        assert_eq!(r[0].ttm["net_income"], 5_231_000_000.0);
+        assert!(
+            facts["NetIncomeLoss"]
+                .iter()
+                .all(|f| f.accn != "a-2026-08-17"),
+            "the DEF 14A fact is dropped"
+        );
+    }
+
+    #[test]
+    fn sixteen_week_quarters_are_a_last_resort() {
+        let q1 = |facts: &[Rev], filed: &str, end: &str| {
+            let facts = facts_of(facts);
+            let (r, _) = rows(&one_10q(filed, end), &facts, &facts, None, d("2026-01-01"));
+            r.into_iter().next().unwrap()
+        };
+        // COST's shape: three 12-week quarters, so Q4 is the year less 36 weeks, 112 days.
+        let cost = [
+            ("Revenues", "2023-09-04", "2023-11-26", 100.0, "2023-12-14"),
+            ("Revenues", "2023-11-27", "2024-02-18", 110.0, "2024-03-13"),
+            ("Revenues", "2023-09-04", "2024-02-18", 210.0, "2024-03-13"),
+            ("Revenues", "2024-02-19", "2024-05-12", 120.0, "2024-06-05"),
+            ("Revenues", "2023-09-04", "2024-05-12", 330.0, "2024-06-05"),
+            ("Revenues", "2023-09-04", "2024-09-01", 480.0, "2024-10-09"),
+            ("Revenues", "2024-09-02", "2024-11-24", 130.0, "2024-12-18"),
+        ];
+        let r = q1(&cost, "2024-12-18", "2024-11-24");
+        assert_eq!(
+            r.ttm.get("revenues"),
+            Some(&(130.0 + 150.0 + 120.0 + 110.0))
+        );
+        // KR's shape: a 16-week first quarter, reported only as such.
+        let kr = [(
+            "Revenues",
+            "2024-02-03",
+            "2024-05-25",
+            45_269.0,
+            "2024-06-28",
+        )];
+        let r = q1(&kr, "2024-06-28", "2024-05-25");
+        assert_eq!(
+            (r.values["revenues"], r.duration_days),
+            (45_269.0, Some(112))
+        );
+        // SPWH's shape: a 113-day acquisition stub ends with the year; Q4 is still the year less
+        // nine months (258.2), not the stub (24.3).
+        let spwh = [
+            ("Revenues", "2019-05-05", "2019-08-03", 210.0, "2019-09-01"),
+            ("Revenues", "2019-08-04", "2019-11-02", 230.0, "2019-12-05"),
+            ("Revenues", "2019-02-03", "2019-11-02", 628.2, "2019-12-05"),
+            ("Revenues", "2019-02-03", "2020-02-01", 886.4, "2020-04-01"),
+            ("Revenues", "2019-10-11", "2020-02-01", 24.3, "2020-04-01"),
+            ("Revenues", "2020-02-02", "2020-05-02", 250.0, "2020-06-05"),
+        ];
+        let r = q1(&spwh, "2020-06-05", "2020-05-02");
+        assert_eq!(
+            r.ttm.get("revenues"),
+            Some(&(250.0 + (886.4 - 628.2) + 230.0 + 210.0))
+        );
     }
 }
