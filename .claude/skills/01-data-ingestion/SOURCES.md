@@ -352,7 +352,14 @@ Rows are built per accession of form `10-K`, `10-Q`, `10-K/A`, `10-Q/A`
    in the table that has a nonzero value for it as known at `filing_date`,
    and a zero only when no tag has a nonzero value for it; the tags are
    never added together, and a row whose winning tag already gives a TTM
-   keeps it. Otherwise null. Component values are "known at this
+   keeps it. Otherwise null. A derived quarter (item 4) of such a stitched
+   TTM may take its two cumulative figures from two different tags (a year
+   tagged `Revenues` in the 10-K less nine months tagged otherwise in the
+   10-Qs). A stitched revenue quarter that would come out negative (a
+   component's or a shell's year less another tag's nine months, a recast
+   year less the original nine months) is not derived, so that TTM is null;
+   a positive one is kept, with any difference of basis between its two
+   figures. Component values are "known at this
    `filing_date`" (restated values filed before this filing replace the
    original, later restatements do not exist yet). This is the one place
    period arithmetic on `period_end` is allowed (below).

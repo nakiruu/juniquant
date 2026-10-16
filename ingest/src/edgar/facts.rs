@@ -291,11 +291,34 @@ fn quarter(v: &BTreeMap<(NaiveDate, NaiveDate), f64>, e: NaiveDate) -> Option<(f
     }
     ending()
         .filter(|((s, _), _)| days(e, *s) > 100)
-        .find_map(|((s, _), x)| {
-            v.iter()
-                .find(|((s2, e2), _)| s2 == s && (70..=110).contains(&days(e, *e2)))
-                .map(|((_, e2), y)| (x - y, days(e, *e2)))
-        })
+        .find_map(|((s, _), x)| shorter(v, *s, e).map(|(e2, y)| (x - y, days(e, e2))))
+}
+
+/// The cumulative value [`quarter`] subtracts from the one over `(s, e)`: the first with the same
+/// start that ends 70-110 days earlier, as `(end, value)`.
+fn shorter(
+    v: &BTreeMap<(NaiveDate, NaiveDate), f64>,
+    s: NaiveDate,
+    e: NaiveDate,
+) -> Option<(NaiveDate, f64)> {
+    v.iter()
+        .find(|((s2, e2), _)| *s2 == s && (70..=110).contains(&days(e, *e2)))
+        .map(|((_, e2), y)| (*e2, *y))
+}
+
+/// Drops each cumulative revenue value below the shorter one [`quarter`] would subtract from it:
+/// that quarter would be negative, which revenue is not (a component's year less the total's
+/// nine months, a shell's zero year less its successor's, a recast year less the original nine
+/// months). The quarter, and a TTM through it, is then missing.
+fn drop_negative_quarters(v: &mut BTreeMap<(NaiveDate, NaiveDate), f64>) {
+    let bad: Vec<_> = v
+        .iter()
+        .filter(|&(&(s, e), x)| days(e, s) > 100 && shorter(v, s, e).is_some_and(|(_, y)| *x < y))
+        .map(|(k, _)| *k)
+        .collect();
+    for k in bad {
+        v.remove(&k);
+    }
 }
 
 /// The periods of one field as known at `asof`, each from the first of `tags` that has a nonzero
@@ -303,9 +326,11 @@ fn quarter(v: &BTreeMap<(NaiveDate, NaiveDate), f64>, e: NaiveDate) -> Option<(f
 /// ALK's FY2017 10-K has `Revenues` 0 next to `SalesRevenueNet` 7,933M). A filer that switched
 /// tags (ASC 606) holds its quarters under both; the tags are never added.
 ///
-/// shortcut: a derived quarter can subtract one tag's cumulative figure from another's (a recast
-/// Q1 of the new tag from the old tag's six months), so it carries that restatement; upgrade by
-/// reading a cumulative chain from one tag if the accuracy of stitched rows matters.
+/// shortcut: a derived quarter can take its two cumulative values from two tags, which can differ
+/// in basis, concept or entity; for revenue a negative quarter is dropped
+/// ([`drop_negative_quarters`]), a positive one is kept and carries the difference (a recast year
+/// less the original nine months). Upgrade by deriving each quarter inside one tag if stitched
+/// TTMs must be exact; a 10-K tagged `Revenues` over 10-Qs tagged otherwise then loses its Q4.
 fn merged_view(
     facts: &Facts,
     tags: &[&str],
@@ -461,8 +486,14 @@ pub fn rows(filings: &[Filing], facts: &Facts, today: NaiveDate) -> (Vec<Row>, D
         for (field, tags) in FLOWS {
             if let Some((t, (x, d, tt))) = tags.iter().find_map(|t| flow(t).map(|v| (*t, v))) {
                 // The winning tag alone may lack four quarters (a tag switch): then take them from
-                // the field's tags, one tag per period.
-                let tt = tt.or_else(|| ttm_of(&merged_view(facts, tags, f.filing_date), pe));
+                // the field's tags, one tag per period, and no revenue quarter below zero.
+                let tt = tt.or_else(|| {
+                    let mut v = merged_view(facts, tags, f.filing_date);
+                    if *field == "revenues" {
+                        drop_negative_quarters(&mut v);
+                    }
+                    ttm_of(&v, pe)
+                });
                 r.values.insert(field, x);
                 r.tag_used.insert(field, t.to_owned());
                 if let Some(tt) = tt {
@@ -981,5 +1012,66 @@ mod tests {
             (OLD, "2017-07-01", "2017-09-30", 0.0, "2017-11-01"),
         ]);
         assert_eq!(q1_2018(&facts).ttm.get("revenues"), Some(&340.0));
+    }
+
+    #[test]
+    fn stitched_revenue_ttm_refuses_a_negative_derived_quarter() {
+        let q1 = (NEW, "2018-01-01", "2018-03-31", 130.0, "2018-05-01");
+        // VRT's shape: a shell's `Revenues` is a real 0 for every 2017 period; the successor's new
+        // tag has the 2017 comparatives but no year. Q4 2017 would be 0 - 330.
+        let mut shell = y2017("Revenues");
+        shell.iter_mut().for_each(|f| f.3 = 0.0);
+        shell.extend([
+            (NEW, "2017-01-01", "2017-03-31", 100.0, "2018-05-01"),
+            (NEW, "2017-01-01", "2017-06-30", 210.0, "2018-05-01"),
+            (NEW, "2017-01-01", "2017-09-30", 330.0, "2018-05-01"),
+        ]);
+        // AIT's shape: `Revenues` holds a component (20) for the year; Q4 would be 20 - 330.
+        let mut component = y2017(OLD);
+        component.push(("Revenues", "2017-01-01", "2017-12-31", 20.0, "2018-02-20"));
+        // AWI's shape, inside one tag: the year is recast (430) below the original nine months
+        // (450), and Q3 is a reported quarter; Q4 would be 430 - 450.
+        let mut recast = y2017(OLD);
+        recast[2].3 = 450.0;
+        recast.push((OLD, "2017-07-01", "2017-09-30", 120.0, "2017-11-01"));
+        let ttm = |mut facts: Vec<Rev>| {
+            facts.push(q1);
+            q1_2018(&facts).ttm.get("revenues").copied()
+        };
+        assert_eq!([shell, component, recast].map(ttm), [None, None, None]);
+        // A derived quarter of 0 is not negative: a year without revenue stays (130 + 0 + 0 + 0).
+        let mut idle = y2017(OLD);
+        idle.iter_mut().for_each(|f| f.3 = 0.0);
+        assert_eq!(ttm(idle), Some(130.0));
+    }
+
+    #[test]
+    fn stitched_ttm_keeps_a_positive_quarter_mixed_from_two_tags() {
+        // The limit of the rule: the new tag's recast year (460) less the old tag's nine months
+        // (330) is a positive quarter, so the TTM is 130 + 130 + 120 + 110, not the old tag's 460.
+        let mut facts = y2017(OLD);
+        facts.extend([
+            (NEW, "2017-01-01", "2017-12-31", 460.0, "2018-02-20"),
+            (NEW, "2018-01-01", "2018-03-31", 130.0, "2018-05-01"),
+        ]);
+        assert_eq!(q1_2018(&facts).ttm.get("revenues"), Some(&490.0));
+    }
+
+    #[test]
+    fn negative_quarters_stay_for_net_income_and_the_winning_tag() {
+        let q4_loss = |tag| {
+            let mut facts = y2017(tag);
+            facts[3].3 = 300.0;
+            facts
+        };
+        // A net loss in Q4 is real: 130 + (300 - 330) + 120 + 110.
+        let (old, new) = ("ProfitLoss", "NetIncomeLoss");
+        let mut stitched = q4_loss(old);
+        stitched.push((new, "2018-01-01", "2018-03-31", 130.0, "2018-05-01"));
+        assert_eq!(q1_2018(&stitched).ttm.get("net_income"), Some(&330.0));
+        // The winning tag's own TTM is never filtered.
+        let mut own = q4_loss(NEW);
+        own.push((NEW, "2018-01-01", "2018-03-31", 130.0, "2018-05-01"));
+        assert_eq!(q1_2018(&own).ttm.get("revenues"), Some(&330.0));
     }
 }

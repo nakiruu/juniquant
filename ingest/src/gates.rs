@@ -53,6 +53,8 @@ pub struct FilingRow {
     pub acceptance_et: Option<NaiveDate>,
     /// `amends_accession`.
     pub amends: Option<String>,
+    /// `revenues`: the row's own period (a 10-Q's quarter).
+    pub revenues: Option<f64>,
     /// `revenue_ttm`.
     pub revenue_ttm: Option<f64>,
     /// `tag_used.revenues`.
@@ -392,6 +394,30 @@ pub fn tag_switches(rows: &[FilingRow]) -> Outcome {
         "tag_switches",
         false,
         "revenue-tag switches with a jump above 30%",
+        out,
+    )
+}
+
+/// 10-Q rows whose `revenue_ttm` is below 0 or below the row's own positive quarter, which four
+/// quarters of revenue cannot be (a derived quarter mixing two bases or concepts); listed, WARN.
+#[must_use]
+pub fn ttm_below_quarter(rows: &[FilingRow]) -> Outcome {
+    let out = rows
+        .iter()
+        .filter(|r| r.form.starts_with("10-Q"))
+        .filter_map(|r| Some((r, r.revenue_ttm?, r.revenues.unwrap_or(0.0))))
+        .filter(|(_, t, q)| *t < q.max(0.0))
+        .map(|(r, t, q)| {
+            (
+                r.figi.clone(),
+                format!("{} quarter {q:.0}, ttm {t:.0}", r.accession),
+            )
+        })
+        .collect();
+    count(
+        "ttm_below_quarter",
+        false,
+        "10-Q revenue_ttm below 0 or below the row's own quarter",
         out,
     )
 }
@@ -2173,6 +2199,33 @@ mod tests {
             }),
             ["validate_filings.r8"]
         );
+    }
+
+    #[test]
+    fn ttm_below_quarter_lists_implausible_10q_revenue_ttms() {
+        let r = |acc: &str, form: &str, q: Option<f64>, ttm: Option<f64>| FilingRow {
+            form: form.into(),
+            revenues: q,
+            revenue_ttm: ttm,
+            ..row(acc, "2024-05-06", "2024-03-31")
+        };
+        let rows = [
+            r("fine", "10-Q", Some(100.0), Some(400.0)),
+            r("negative", "10-Q", Some(100.0), Some(-5.0)),
+            r("below", "10-Q/A", Some(100.0), Some(90.0)),
+            r("negative-quarter", "10-Q", Some(-30.0), Some(-20.0)),
+            r("zero", "10-Q", Some(0.0), Some(0.0)),
+            r("no-ttm", "10-Q", Some(100.0), None),
+            r("annual", "10-K", Some(-1.0), Some(-1.0)),
+        ];
+        let o = ttm_below_quarter(&rows);
+        assert_eq!(o.level, Level::Warn);
+        let listed: Vec<_> = o
+            .offenders
+            .iter()
+            .map(|(_, n)| n.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(listed, ["negative", "below", "negative-quarter"]);
     }
 
     #[test]

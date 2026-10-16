@@ -1570,6 +1570,7 @@ fn gates(rest: &[&str]) -> Result<(), String> {
                     "amends_accession",
                     "revenue_ttm",
                     "tag_used",
+                    "revenues",
                 ]),
                 &[],
                 None,
@@ -1583,6 +1584,7 @@ fn gates(rest: &[&str]) -> Result<(), String> {
         );
         let at = b.column(6).as_primitive::<TimestampNanosecondType>();
         let rev = b.column(8).as_primitive::<Float64Type>();
+        let quarter = b.column(10).as_primitive::<Float64Type>();
         let opt = |a: &StringArray, i: usize| a.is_valid(i).then(|| a.value(i).to_owned());
         let rows: Vec<FilingRow> = (0..b.num_rows())
             .map(|i| FilingRow {
@@ -1596,6 +1598,7 @@ fn gates(rest: &[&str]) -> Result<(), String> {
                     eodhd::eastern(chrono::DateTime::from_timestamp_nanos(at.value(i))).date()
                 }),
                 amends: opt(amends, i),
+                revenues: quarter.is_valid(i).then(|| quarter.value(i)),
                 revenue_ttm: rev.is_valid(i).then(|| rev.value(i)),
                 revenue_tag: opt(tags, i).and_then(|t| {
                     serde_json::from_str::<serde_json::Value>(&t)
@@ -1672,6 +1675,7 @@ fn gates(rest: &[&str]) -> Result<(), String> {
         results.push(("G7", "fundamentals", no_xbrl));
         results.push(("G7", "fundamentals", gates::tag_switches(&rows)));
         results.push(("G7", "fundamentals", gates::ttm_nulls(&rows)));
+        results.push(("G7", "fundamentals", gates::ttm_below_quarter(&rows)));
     }
     if g8 {
         let (_, subs_path) = latest_zip(&s, "submissions_zip")?;
