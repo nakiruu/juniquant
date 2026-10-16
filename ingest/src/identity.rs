@@ -1396,6 +1396,71 @@ pub fn overrides(path: &Path, figis: &HashSet<String>) -> Result<Vec<Override>, 
     Ok(out)
 }
 
+/// The rules of the owner's rows ([`overrides`]) that need the whole run: `current` is each
+/// FIGI's `security_master` CIK, `preds` the automatic predecessors ([`master_predecessors`])
+/// and `pool` every filer's filings (the form indexes). The `taken` rule does not apply.
+///
+/// # Errors
+///
+/// A row names the security's own filer; another `cik` spell of its FIGI (automatic or a row)
+/// has another CIK and the same end (one predecessor per notice); its filer filed no report
+/// (`REPORT_FORMS`) in the `SUCCESSION_REPORT_DAYS` to `to_date`; or `to_date` is not before
+/// the latest 8-K12B or 8-K12G3 of the security's filer.
+pub fn check_overrides(
+    ovr: &[Override],
+    current: &HashMap<String, String>,
+    preds: &BTreeMap<String, Vec<Predecessor>>,
+    pool: &HashMap<String, Forms>,
+) -> Result<(), String> {
+    let filed = |c: &str, kinds: &'static [&'static str]| {
+        pool.get(c)
+            .into_iter()
+            .flatten()
+            .filter(move |(f, _)| kinds.contains(&f.as_str()))
+            .map(|x| x.1)
+    };
+    for (figi, cik, _, to) in ovr {
+        if current.get(figi) == Some(cik) {
+            return Err(format!("{figi} {cik} is the security's own filer"));
+        }
+        let auto = preds.get(figi).into_iter().flatten().map(|p| (&p.0, p.1));
+        let rows = ovr.iter().filter(|o| &o.0 == figi).map(|o| (&o.1, o.3));
+        if let Some((other, _)) = auto.chain(rows).find(|(c, d)| *c != cik && d == to) {
+            return Err(format!(
+                "{figi}: {cik} and {other} both end {to}: one predecessor per notice"
+            ));
+        }
+        let from = to
+            .checked_sub_days(chrono::Days::new(SUCCESSION_REPORT_DAYS))
+            .unwrap_or(NaiveDate::MIN);
+        if !filed(cik, REPORT_FORMS).any(|d| from <= d && d <= *to) {
+            return Err(format!(
+                "{figi} {cik}: no 10-K/10-Q/20-F/40-F in the {SUCCESSION_REPORT_DAYS} days to {to}"
+            ));
+        }
+        let notice = current
+            .get(figi)
+            .and_then(|c| filed(c, SUCCESSION_FORMS).max());
+        if let Some(n) = notice.filter(|n| to >= n) {
+            return Err(format!(
+                "{figi} {cik}: to_date {to} is not before its filer's notice {n}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The days of `eligible` (a security's eligible `universe` dates) a predecessor could fill:
+/// from [`crate::gates::xbrl_start`], before both the `notice` and the security's first
+/// fundamentals row `first_filed` (any day without one).
+fn gap_days(eligible: &[NaiveDate], notice: NaiveDate, first_filed: Option<NaiveDate>) -> usize {
+    let end = first_filed.map_or(notice, |f| f.min(notice));
+    eligible
+        .iter()
+        .filter(|d| crate::gates::xbrl_start() <= **d && **d < end)
+        .count()
+}
+
 /// `security_spells` rows: each code's EODHD code, ticker, ISIN and CUSIP; the CUSIP of a
 /// 13(f) resolution carries the first and last quarter it was listed; a predecessor filer's
 /// CIK (`preds`, by FIGI, [`master_predecessors`]) is valid to the day before its successor's
@@ -2428,15 +2493,16 @@ mod tests {
 
     #[test]
     fn overrides_become_cik_spells() {
-        let (_dir, p) =
-            overrides_file("BBG009S39JX6,1288776,,2015-10-01,\"Google Inc, 8-K12B 2015-10-02\"\n");
+        let (_dir, p) = overrides_file(
+            "BBG009S39JX6,1288776,2004-08-19,2015-10-01,\"Google Inc, 8-K12B 2015-10-02\"\n",
+        );
         let o = overrides(&p, &HashSet::from([GOOGL.to_owned()])).unwrap();
         assert_eq!(
             o,
             [(
                 GOOGL.to_owned(),
                 "0001288776".to_owned(),
-                None,
+                Some(day(2004, 8, 19)),
                 day(2015, 10, 1)
             )]
         );
@@ -2448,7 +2514,7 @@ mod tests {
                 GOOGL.into(),
                 "cik".into(),
                 "0001288776".into(),
-                None,
+                Some(day(2004, 8, 19)),
                 Some(day(2015, 10, 1)),
                 "override".into()
             )]
@@ -2476,15 +2542,18 @@ mod tests {
             ],
         )
         .unwrap();
-        let all = BTreeMap::from([
+        let all = HashMap::from([
             (
-                "0000813828",
+                "0000813828".to_owned(),
                 vec![
                     ("10-Q".to_owned(), day(2025, 5, 8)),
                     ("25-NSE".to_owned(), day(2025, 8, 7)),
                 ],
             ),
-            ("0002041610", vec![("8-K12B".to_owned(), day(2025, 8, 7))]),
+            (
+                "0002041610".to_owned(),
+                vec![("8-K12B".to_owned(), day(2025, 8, 7))],
+            ),
         ]);
         let p0 = BTreeMap::from([
             (viac.to_owned(), day(2005, 1, 3)),
@@ -2503,19 +2572,103 @@ mod tests {
             None,
             day(2025, 8, 6),
         )];
-        let log = QualityLog::new("test", day(2026, 10, 16));
-        let b = spells_batch(&[], &BTreeMap::new(), &auto, &o, &log).unwrap();
-        assert_eq!(
-            spell_rows(&b),
-            [(
-                psky.into(),
-                "cik".into(),
-                "0000813828".into(),
-                None,
-                Some(day(2025, 8, 6)),
-                "override".into()
-            )]
+        let current = HashMap::from([
+            (viac.to_owned(), "0000813828".to_owned()),
+            (psky.to_owned(), "0002041610".to_owned()),
+        ]);
+        assert_eq!(check_overrides(&o, &current, &auto, &all), Ok(()));
+    }
+
+    #[test]
+    fn overrides_reject_the_securitys_own_filer() {
+        let current = HashMap::from([(GOOGL.to_owned(), "0001652044".to_owned())]);
+        let o = [(
+            GOOGL.to_owned(),
+            "0001652044".to_owned(),
+            None,
+            day(2015, 10, 1),
+        )];
+        let e = check_overrides(&o, &current, &BTreeMap::new(), &HashMap::new()).unwrap_err();
+        assert!(e.contains(GOOGL) && e.contains("own filer"), "{e}");
+    }
+
+    #[test]
+    fn overrides_must_end_before_the_notice() {
+        let current = HashMap::from([(GOOGL.to_owned(), "0001652044".to_owned())]);
+        let pool = HashMap::from([
+            (
+                "0001652044".to_owned(),
+                // The latest notice ends a row; an earlier one (a chain's) does not.
+                vec![
+                    ("8-K12B".to_owned(), day(2012, 1, 3)),
+                    ("8-K12B".to_owned(), day(2015, 10, 2)),
+                ],
+            ),
+            (
+                "0001288776".to_owned(),
+                vec![("10-Q".to_owned(), day(2015, 7, 23))],
+            ),
+        ]);
+        let check = |cik: &str, to| {
+            let o = [(GOOGL.to_owned(), cik.to_owned(), None, to)];
+            check_overrides(&o, &current, &BTreeMap::new(), &pool)
+        };
+        assert_eq!(check("0001288776", day(2015, 10, 1)), Ok(()));
+        assert!(check("0001288776", day(2015, 10, 2)).is_err());
+        let e = check("0001288776", day(2016, 2, 11)).unwrap_err();
+        assert!(
+            e.contains("not before its filer's notice 2015-10-02"),
+            "{e}"
         );
+        // No filer, a report only after to_date, or one more than 400 days before it.
+        for (cik, to) in [
+            ("0000000000", day(2015, 10, 1)),
+            ("0001288776", day(2015, 7, 22)),
+            ("0001288776", day(2016, 9, 1)),
+        ] {
+            let e = check(cik, to).unwrap_err();
+            assert!(e.contains("no 10-K/10-Q/20-F/40-F"), "{e}");
+        }
+    }
+
+    #[test]
+    fn overrides_allow_one_predecessor_per_notice() {
+        let (shld, dis) = ("BBG000PQ6YJ3", "BBG000BH4R78");
+        let current = HashMap::from([
+            (shld.to_owned(), "0001310067".to_owned()),
+            (dis.to_owned(), "0001744489".to_owned()),
+        ]);
+        let row = |f: &str, c: &str, to| (f.to_owned(), c.to_owned(), None, to);
+        // Sears Roebuck and Kmart Holding, for Sears Holdings' one notice.
+        let two = [
+            row(shld, "0000319256", day(2005, 3, 23)),
+            row(shld, "0001229206", day(2005, 3, 23)),
+        ];
+        let e = check_overrides(&two, &current, &BTreeMap::new(), &HashMap::new()).unwrap_err();
+        assert!(e.contains("one predecessor per notice"), "{e}");
+        let auto = BTreeMap::from([(
+            dis.to_owned(),
+            vec![("0001001039".to_owned(), day(2019, 3, 19))],
+        )]);
+        let o = [row(dis, "0000029082", day(2019, 3, 19))];
+        let e = check_overrides(&o, &current, &auto, &HashMap::new()).unwrap_err();
+        assert!(e.contains("one predecessor per notice"), "{e}");
+    }
+
+    #[test]
+    fn eligible_days_count_the_days_a_predecessor_could_fill() {
+        let days = [
+            day(2011, 6, 30),
+            day(2011, 7, 1),
+            day(2012, 1, 3),
+            day(2013, 1, 2),
+            day(2015, 10, 1),
+            day(2015, 10, 2),
+        ];
+        // From 2011-07-01, before both the notice and the first fundamentals row.
+        assert_eq!(gap_days(&days, day(2015, 10, 2), Some(day(2013, 1, 2))), 2);
+        assert_eq!(gap_days(&days, day(2015, 10, 2), None), 4);
+        assert_eq!(gap_days(&days, day(2015, 10, 2), Some(day(2009, 8, 6))), 0);
     }
 
     #[test]
@@ -3193,17 +3346,13 @@ pub mod run {
         let secs = securities(&master)?;
         let figis: HashSet<String> = secs.iter().map(|s| s.0.clone()).collect();
         let ovr = super::overrides(&job.overrides, &figis).map_err(RunError::Other)?;
-        if let Some(o) = ovr.iter().find(|o| {
-            secs.iter()
-                .any(|s| s.0 == o.0 && s.1.as_ref() == Some(&o.1))
-        }) {
-            return Err(RunError::Other(format!(
-                "{}: {} {} is the security's own filer",
-                job.overrides.display(),
-                o.0,
-                o.1
-            )));
-        }
+        let current: HashMap<String, String> = secs
+            .iter()
+            .filter_map(|s| Some((s.0.clone(), s.1.clone()?)))
+            .collect();
+        let pool = index_forms(job, today)?;
+        super::check_overrides(&ovr, &current, &preds, &pool)
+            .map_err(|e| RunError::Other(format!("{}: {e}", job.overrides.display())))?;
         // For the owner (O6): the securities with no `cik` spell, and every filer that passes
         // `succession` for theirs, whatever its name.
         let spelled: BTreeSet<&str> = preds
@@ -3216,7 +3365,6 @@ pub mod run {
             .filter(|s| !spelled.contains(s.0.as_str()))
             .filter_map(|s| Some((s.0.clone(), s.1.clone()?)))
             .collect();
-        let pool = index_forms(job, today)?;
         // The first pass names the filers whose submissions JSON the second pass scores.
         let mut meta = HashMap::new();
         if let Some(z) = subs.as_mut() {
@@ -3310,17 +3458,21 @@ pub mod run {
     }
 
     /// Writes `found` to `path` (`predecessor_candidates.csv`; a temp file, then a rename) with
-    /// each security's ticker and its eligible days before the notice (the last `universe`).
+    /// each security's ticker and its `eligible_days`: the eligible days of the last `universe`
+    /// from 2011-07-01 ([`crate::gates::xbrl_start`]) before both the notice and the security's
+    /// first `fundamentals` row, the days a predecessor could fill ([`super::gap_days`]).
     fn write_candidates(
         path: &Path,
         found: &[super::Candidate],
         secs: &[(String, Option<String>, String)],
         lake: &lake::Lake,
     ) -> Result<(), RunError> {
+        use arrow::array::Array;
+        use arrow::datatypes::Date32Type;
         let u = lake.read_dataset("universe", Some(&["figi", "date", "eligible"]), &[], None)?;
         let (f, d, e) = (
             u.column(0).as_string::<i32>(),
-            u.column(1).as_primitive::<arrow::datatypes::Date32Type>(),
+            u.column(1).as_primitive::<Date32Type>(),
             u.column(2).as_boolean(),
         );
         let want: BTreeSet<&str> = found.iter().map(|c| c.figi.as_str()).collect();
@@ -3328,6 +3480,18 @@ pub mod run {
         for i in (0..u.num_rows()).filter(|&i| e.value(i) && want.contains(f.value(i))) {
             if let Some(x) = d.value_as_date(i) {
                 days.entry(f.value(i)).or_default().push(x);
+            }
+        }
+        let fu = lake.read_dataset("fundamentals", Some(&["figi", "filing_date"]), &[], None)?;
+        let (ff, fd) = (
+            fu.column(0).as_string::<i32>(),
+            fu.column(1).as_primitive::<Date32Type>(),
+        );
+        let mut first: HashMap<&str, NaiveDate> = HashMap::new();
+        for i in (0..fu.num_rows()).filter(|&i| fd.is_valid(i) && want.contains(ff.value(i))) {
+            if let Some(x) = fd.value_as_date(i) {
+                let at = first.entry(ff.value(i)).or_insert(x);
+                *at = (*at).min(x);
             }
         }
         let ticker: HashMap<&str, &str> =
@@ -3350,9 +3514,9 @@ pub mod run {
         ])
         .map_err(bad)?;
         for c in found {
-            let n = days
-                .get(c.figi.as_str())
-                .map_or(0, |v| v.iter().filter(|x| **x < c.notice).count());
+            let n = days.get(c.figi.as_str()).map_or(0, |v| {
+                super::gap_days(v, c.notice, first.get(c.figi.as_str()).copied())
+            });
             w.write_record([
                 c.figi.as_str(),
                 ticker.get(c.figi.as_str()).copied().unwrap_or_default(),

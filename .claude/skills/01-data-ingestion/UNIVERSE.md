@@ -150,13 +150,18 @@ One row per security (listed share class), keyed by the US composite FIGI
 1. `override`: a row in `config/identifier_overrides.csv` (owner-reviewed, committed; columns
    `figi,cik,from_date,to_date,note`, ADR 0001). Built 2026-10-16 for predecessor filers only
    (below): each row is a `cik` spell of the FIGI in `security_spells`, `valid_from` its
-   `from_date` (empty: unknown), `valid_to` its `to_date`, source `override`, so
+   `from_date` (empty: unknown) (recorded only: fundamentals and filing_events read valid_to
+   alone, so the filer's filings before from_date still become the security's; leave it
+   empty), `valid_to` its `to_date`, source `override`, so
    `fundamentals` and `filing_events` take that filer's filings up to `to_date`. A row is never
    dropped because another security has the filer as its CIK (PSKY's Paramount Global is
    VIAC's and PARAA's); a row that repeats an automatic spell is dropped with a WARN row
    (`data_quality`, dataset `security_spells`). An unknown FIGI, an empty `to_date`, a
-   `from_date` after it, or the security's own CIK stops the run. Not built: overriding the
-   current CIK, and the `alias` rows of §3.
+   `from_date` after it, or the security's own CIK stops the run, and so does a row whose CIK
+   and `to_date` fit no succession: another CIK of the FIGI (automatic or a row) ending the
+   same day (one predecessor per notice), no 10-K/10-Q/20-F/40-F of the filer in the 400 days
+   to `to_date` (the form indexes), or a `to_date` on or after the security's filer's latest
+   8-K12B or 8-K12G3. Not built: overriding the current CIK, and the `alias` rows of §3.
 2. `exact`: the canonical ticker equals a ticker of the current
    `company_tickers` map, or of a submissions `tickers[]` entry.
 3. `name`: the normalized holdings name (upper-case, punctuation and
@@ -183,8 +188,9 @@ owner's review list (O6): for each security with no `cik` spell whose filer file
 or 8-K12G3, every filer of any name that passes the succession test below (read from the
 landed quarterly form indexes, 2005 on), best first by `score` = 4 for the successor's SIC,
 2 for its business address (street and 5-digit ZIP), 1 for its phone (the submissions JSON
-of the zip's date); `eligible_days` counts the security's eligible `universe` days before the
-notice. An accepted row is copied to the overrides file with `to_date` the day before the
+of the zip's date); `eligible_days` counts the eligible universe days from 2011-07-01 before
+both the notice and the security's first fundamentals row: the days a predecessor could fill.
+An accepted row is copied to the overrides file with `to_date` the day before the
 notice. `--offline DATE` sends no request at all: OpenFIGI and the SEC also answer from the
 landing zone, the SEC's dated files as landed for DATE.
 
