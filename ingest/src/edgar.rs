@@ -276,12 +276,16 @@ pub type SecRows<'a> = (&'a Security, Rc<Vec<facts::Row>>);
 /// cut), in the order of `secs`, and the filer's dropped filings. A row's own values come from
 /// `own`, the filer's facts. Its TTMs also read the facts of the security's predecessor filers
 /// ([`spells`]) whose spell ends before the filer's own (all of them, for its current filer),
-/// each cut at its spell's end: filed later, they describe another entity. Securities with the
-/// same predecessors share one computation; `load` gives a predecessor's facts.
+/// each cut at its spell's end: filed later, they describe another entity. The mirror cut keeps
+/// out the filer's own facts filed by the latest of those ends: they are the pre-succession
+/// registrant's (a shell, a legal acquirer), and its rows for periods ending by then read its
+/// own facts alone ([`facts::rows`]). Securities with the same predecessors share one
+/// computation; `load` gives a predecessor's facts.
 ///
 /// # Errors
 ///
 /// [`BuildError`] from `load`.
+// shortcut: a successor whose statements present another accounting predecessor (AZPN, CLNY, LION) mixes bases in its first year and only negative revenue quarters are refused; upgrade with a curated spell exclusion if such a TTM matters.
 pub fn filer_rows<'a>(
     spells: &BTreeMap<&str, Vec<(&str, NaiveDate)>>,
     cik: &str,
@@ -312,10 +316,13 @@ pub fn filer_rows<'a>(
             p.values_mut().for_each(|v| v.retain(|f| f.filed <= to));
             before = facts::union(&before, &p);
         }
-        let (rows, d) = if preds.is_empty() {
-            facts::rows(filings, own, own, today)
-        } else {
-            facts::rows(filings, own, &facts::union(&before, own), today)
+        let (rows, d) = match preds.last() {
+            None => facts::rows(filings, own, own, None, today),
+            Some(&(_, e)) => {
+                let mut after = own.clone();
+                after.values_mut().for_each(|v| v.retain(|f| f.filed > e));
+                facts::rows(filings, own, &facts::union(&before, &after), Some(e), today)
+            }
         };
         // The same for every set: a row's existence and values come from `own` alone.
         dropped.get_or_insert(d);
@@ -647,16 +654,160 @@ mod tests {
         }
     }
 
-    /// A successor's first 10-Q: Q3 2015, filed 2015-11-02 in the accession `a-2015-11-02`.
-    fn q3_2015() -> Vec<facts::Filing> {
-        vec![facts::Filing {
-            accession: "a-2015-11-02".into(),
-            filing_date: day("2015-11-02"),
-            report_date: Some(day("2015-09-30")),
+    /// A 10-Q filed on `filed` for the period ending `end`, in the accession `a-<filed>`.
+    fn ten_q(filed: &str, end: &str) -> facts::Filing {
+        facts::Filing {
+            accession: format!("a-{filed}"),
+            filing_date: day(filed),
+            report_date: Some(day(end)),
             form: "10-Q".into(),
             acceptance: None,
             items: Vec::new(),
-        }]
+        }
+    }
+
+    /// A successor's first 10-Q: Q3 2015, filed 2015-11-02 in the accession `a-2015-11-02`.
+    fn q3_2015() -> Vec<facts::Filing> {
+        vec![ten_q("2015-11-02", "2015-09-30")]
+    }
+
+    /// The rows of C, the current filer of F, whose predecessor P (facts `pred`) ends on `to`.
+    fn successor_rows(
+        to: &str,
+        filings: &[facts::Filing],
+        own: &facts::Facts,
+        pred: &facts::Facts,
+    ) -> Vec<facts::Row> {
+        let by_cik = BTreeMap::from([
+            ("C".to_owned(), vec![sec("F", None)]),
+            ("P".to_owned(), vec![sec("F", Some(to))]),
+        ]);
+        let (per_sec, _) = filer_rows(
+            &spells(&by_cik),
+            "C",
+            &by_cik["C"],
+            filings,
+            own,
+            day("2026-01-01"),
+            &mut |_| Ok(pred.clone()),
+        )
+        .unwrap();
+        per_sec[0].1.as_ref().clone()
+    }
+
+    #[test]
+    fn a_successor_fact_filed_by_the_succession_stays_out_of_the_history() {
+        // ETN's shape: P reports Q2 and Q3 2015 (and nine months of 30); the shell C files its own
+        // Q3 of 0 before P's spell ends on 2015-12-03, or on that day. Then C's year and Q1 2016.
+        for shell in ["2015-11-14", "2015-12-03"] {
+            let pred = revenues(vec![
+                rev("2015-04-01", "2015-06-30", 10.0, "2015-08-01"),
+                rev("2015-07-01", "2015-09-30", 10.0, "2015-10-31"),
+                rev("2015-01-01", "2015-09-30", 30.0, "2015-10-31"),
+            ]);
+            let own = revenues(vec![
+                rev("2015-07-01", "2015-09-30", 0.0, shell),
+                rev("2015-01-01", "2015-12-31", 40.0, "2016-02-28"),
+                rev("2016-01-01", "2016-03-31", 12.0, "2016-05-03"),
+            ]);
+            let r = successor_rows(
+                "2015-12-03",
+                &[ten_q("2016-05-03", "2016-03-31")],
+                &own,
+                &pred,
+            );
+            // 12 + (40 - 30) + 10 + 10: Q3 is P's 10, not the shell's 0 (32).
+            assert_eq!(r[0].ttm.get("revenues"), Some(&42.0), "shell filed {shell}");
+        }
+    }
+
+    #[test]
+    fn a_successor_row_for_a_period_before_the_succession_reads_its_own_facts() {
+        // MDT's shape: the shell C files its 10-Q for a quarter ending before the spell end, or on
+        // it, after it. The union would give its 0 and P's three quarters (30).
+        let pred = revenues(vec![
+            rev("2014-10-01", "2014-12-31", 10.0, "2015-02-20"),
+            rev("2015-01-01", "2015-03-31", 10.0, "2015-05-01"),
+            rev("2015-04-01", "2015-06-30", 10.0, "2015-08-01"),
+        ]);
+        let own = revenues(vec![rev("2015-07-01", "2015-09-30", 0.0, "2015-11-02")]);
+        for to in ["2015-10-15", "2015-09-30"] {
+            let r = successor_rows(to, &q3_2015(), &own, &pred);
+            assert_eq!(r[0].values["revenues"], 0.0);
+            assert_eq!(r[0].ttm.get("revenues"), None, "spell end {to}");
+        }
+    }
+
+    #[test]
+    fn a_successor_revenue_ttm_refuses_a_negative_quarter_across_the_succession() {
+        // CLNY's shape: C's year of 40 (another basis), filed after the spell end, less P's nine
+        // months of 70 would be a Q4 2015 of -30 on the winning tag's path.
+        // The same figures as net income: a negative quarter of it is real and stays (R27).
+        let both = |list: Vec<facts::Fact>| {
+            facts::Facts::from([
+                ("Revenues".to_owned(), list.clone()),
+                ("NetIncomeLoss".to_owned(), list),
+            ])
+        };
+        let pred = both(vec![
+            rev("2015-04-01", "2015-06-30", 25.0, "2015-08-01"),
+            rev("2015-07-01", "2015-09-30", 25.0, "2015-11-01"),
+            rev("2015-01-01", "2015-09-30", 70.0, "2015-11-01"),
+        ]);
+        let own = both(vec![
+            rev("2015-01-01", "2015-12-31", 40.0, "2016-02-28"),
+            rev("2016-01-01", "2016-03-31", 60.0, "2016-05-10"),
+            rev("2016-01-01", "2016-06-30", 120.0, "2016-08-10"),
+            rev("2016-01-01", "2016-09-30", 180.0, "2016-11-10"),
+            rev("2016-01-01", "2016-12-31", 170.0, "2017-02-28"),
+            rev("2017-01-01", "2017-03-31", 50.0, "2017-05-10"),
+        ]);
+        let filings = [
+            ten_q("2016-05-10", "2016-03-31"),
+            ten_q("2017-05-10", "2017-03-31"),
+        ];
+        let r = successor_rows("2015-12-20", &filings, &own, &pred);
+        assert_eq!(r[0].ttm.get("revenues"), None);
+        assert_eq!(r[0].ttm.get("net_income"), Some(&80.0));
+        // C's year 2016 starts after the succession: its negative Q4 (170 - 180) stays (R27).
+        assert_eq!(r[1].ttm.get("revenues"), Some(&160.0));
+    }
+
+    #[test]
+    fn a_successor_cost_of_revenue_keeps_a_negative_quarter_across_the_succession() {
+        // Only revenue quarters are refused: C's cost year of 40 less P's nine months of 70 stays
+        // a Q4 of -30 in the CostOfRevenue gross profit TTM.
+        let tags = |list: Vec<(&str, facts::Fact)>| {
+            let mut out = facts::Facts::new();
+            for (tag, f) in list {
+                out.entry(tag.to_owned()).or_default().push(f);
+            }
+            out
+        };
+        let (r, c) = ("Revenues", "CostOfRevenue");
+        let pred = tags(vec![
+            (r, rev("2015-04-01", "2015-06-30", 25.0, "2015-08-01")),
+            (c, rev("2015-04-01", "2015-06-30", 25.0, "2015-08-01")),
+            (r, rev("2015-07-01", "2015-09-30", 25.0, "2015-11-01")),
+            (c, rev("2015-07-01", "2015-09-30", 25.0, "2015-11-01")),
+            (r, rev("2015-01-01", "2015-09-30", 70.0, "2015-11-01")),
+            (c, rev("2015-01-01", "2015-09-30", 70.0, "2015-11-01")),
+        ]);
+        let own = tags(vec![
+            (r, rev("2015-01-01", "2015-12-31", 100.0, "2016-02-28")),
+            (c, rev("2015-01-01", "2015-12-31", 40.0, "2016-02-28")),
+            (r, rev("2016-01-01", "2016-03-31", 60.0, "2016-05-10")),
+            (c, rev("2016-01-01", "2016-03-31", 50.0, "2016-05-10")),
+        ]);
+        let row = &successor_rows(
+            "2015-12-20",
+            &[ten_q("2016-05-10", "2016-03-31")],
+            &own,
+            &pred,
+        )[0];
+        // Revenue 60 + 30 + 25 + 25, less cost 50 - 30 + 25 + 25.
+        assert_eq!(row.ttm.get("revenues"), Some(&140.0));
+        assert_eq!(row.ttm.get("gross_profit"), Some(&70.0));
     }
 
     #[test]
@@ -768,6 +919,70 @@ mod tests {
     }
 
     #[test]
+    fn review_two_predecessors_both_feed_the_ttm() {
+        // P1 reports Q4 2014 and Q1 2015, P2 (its successor, then C's predecessor) Q2 2015.
+        let by_cik = BTreeMap::from([
+            ("C".to_owned(), vec![sec("F", None)]),
+            ("P1".to_owned(), vec![sec("F", Some("2015-05-01"))]),
+            ("P2".to_owned(), vec![sec("F", Some("2015-08-01"))]),
+        ]);
+        let own = revenues(vec![rev("2015-07-01", "2015-09-30", 12.0, "2015-11-02")]);
+        let (per_sec, _) = filer_rows(
+            &spells(&by_cik),
+            "C",
+            &by_cik["C"],
+            &q3_2015(),
+            &own,
+            day("2026-01-01"),
+            &mut |c| {
+                Ok(match c {
+                    "P1" => revenues(vec![
+                        rev("2014-10-01", "2014-12-31", 10.0, "2015-02-20"),
+                        rev("2015-01-01", "2015-03-31", 10.0, "2015-05-01"),
+                    ]),
+                    _ => revenues(vec![rev("2015-04-01", "2015-06-30", 10.0, "2015-08-01")]),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(per_sec[0].1[0].ttm.get("revenues"), Some(&42.0));
+    }
+
+    #[test]
+    fn a_successor_history_is_cut_at_its_latest_predecessors_end() {
+        // P1 until 2015-05-01, P2 until 2015-08-01. C's own Q1 of 0, filed between the two ends,
+        // is the pre-succession registrant's: cut at P1's end, it would replace P1's 10 (32).
+        let by_cik = BTreeMap::from([
+            ("C".to_owned(), vec![sec("F", None)]),
+            ("P1".to_owned(), vec![sec("F", Some("2015-05-01"))]),
+            ("P2".to_owned(), vec![sec("F", Some("2015-08-01"))]),
+        ]);
+        let own = revenues(vec![
+            rev("2015-01-01", "2015-03-31", 0.0, "2015-06-01"),
+            rev("2015-07-01", "2015-09-30", 12.0, "2015-11-02"),
+        ]);
+        let (per_sec, _) = filer_rows(
+            &spells(&by_cik),
+            "C",
+            &by_cik["C"],
+            &q3_2015(),
+            &own,
+            day("2026-01-01"),
+            &mut |c| {
+                Ok(match c {
+                    "P1" => revenues(vec![
+                        rev("2014-10-01", "2014-12-31", 10.0, "2015-02-20"),
+                        rev("2015-01-01", "2015-03-31", 10.0, "2015-05-01"),
+                    ]),
+                    _ => revenues(vec![rev("2015-04-01", "2015-06-30", 10.0, "2015-08-01")]),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(per_sec[0].1[0].ttm.get("revenues"), Some(&42.0));
+    }
+
+    #[test]
     fn a_filer_without_predecessors_rows_are_unchanged() {
         let by_cik = BTreeMap::from([("C".to_owned(), vec![sec("F", None)])]);
         let own = revenues(vec![
@@ -795,7 +1010,7 @@ mod tests {
         assert_eq!(
             (per_sec[0].1.as_ref(), d),
             (
-                &facts::rows(&q3_2015(), &own, &own, today).0,
+                &facts::rows(&q3_2015(), &own, &own, None, today).0,
                 facts::Dropped::default()
             )
         );

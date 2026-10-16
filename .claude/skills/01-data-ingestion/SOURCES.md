@@ -338,7 +338,8 @@ Rows are built per accession of form `10-K`, `10-Q`, `10-K/A`, `10-Q/A`
    `Q2 = YTD2 - Q1`, `Q3 = YTD3 - YTD2`, and the Q4 that has no filing of
    its own: **`Q4 = FY - YTD3`** (equivalently `FY - Q1 - Q2 - Q3`). The
    earlier-period figures are taken as known at this filing's `filing_date`
-   (the latest fact for that period with `filed <= filing_date`). Derived
+   (the latest fact for that period with `filed <= filing_date`; on one
+   filing day a 10-K or 10-Q figure wins over an 8-K, proxy or 6-K one). Derived
    discrete quarters are internal; the `fundamentals` row for a 10-K holds
    the fiscal year, not Q4.
 5. **TTM** (`revenue_ttm`, `net_income_ttm`, `operating_cash_flow_ttm`,
@@ -361,8 +362,12 @@ Rows are built per accession of form `10-K`, `10-Q`, `10-K/A`, `10-Q/A`
    a positive one is kept, with any difference of basis between its two
    figures. A successor filer's TTM (a security whose filer changed CIK, a
    `cik` spell in `security_spells`) also reads its predecessor filer's facts
-   filed up to the predecessor's spell end; the row's own values stay the
-   successor's. Component values are "known at this
+   filed up to the predecessor's spell end. The successor's own facts filed
+   by that end are the pre-succession registrant's (a shell, a legal
+   acquirer) and stay out, and its rows for periods ending by then read its
+   own facts alone. Across the succession, a revenue quarter derived from a
+   cumulative figure that starts by then is not derived when negative. The
+   row's own values stay the successor's. Component values are "known at this
    `filing_date`" (restated values filed before this filing replace the
    original, later restatements do not exist yet). This is the one place
    period arithmetic on `period_end` is allowed (below).

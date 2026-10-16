@@ -189,10 +189,10 @@ pub fn parse_facts(body: &Value) -> Facts {
             else {
                 continue;
             };
-            let mut v: Vec<Fact> = list
+            let mut v: Vec<(Fact, bool)> = list
                 .iter()
                 .filter_map(|f| {
-                    Some(Fact {
+                    let fact = Fact {
                         start: date(f.get("start")),
                         end: date(f.get("end"))?,
                         val: f.get("val")?.as_f64()?,
@@ -203,11 +203,15 @@ pub fn parse_facts(body: &Value) -> Facts {
                             .and_then(Value::as_i64)
                             .and_then(|y| i32::try_from(y).ok()),
                         fp: f.get("fp").and_then(Value::as_str).map(str::to_owned),
-                    })
+                    };
+                    let periodic = f.get("form").and_then(Value::as_str).and_then(form_type);
+                    Some((fact, periodic.is_some()))
                 })
                 .collect();
-            v.sort_by_key(|f| f.filed);
-            out.insert(key, v);
+            // On one filing day a periodic report's figure comes last, so a view takes it over
+            // an 8-K's, a proxy's or a 6-K's filed that day (PNFP 2026-03-02).
+            v.sort_by_key(|(f, periodic)| (f.filed, *periodic));
+            out.insert(key, v.into_iter().map(|(f, _)| f).collect());
         }
     }
     out
@@ -320,14 +324,18 @@ fn shorter(
         .map(|((_, e2), y)| (*e2, *y))
 }
 
-/// Drops each cumulative revenue value below the shorter one [`quarter`] would subtract from it:
-/// that quarter would be negative, which revenue is not (a component's year less the total's
-/// nine months, a shell's zero year less its successor's, a recast year less the original nine
-/// months). The quarter, and a TTM through it, is then missing.
-fn drop_negative_quarters(v: &mut BTreeMap<(NaiveDate, NaiveDate), f64>) {
+/// Drops each cumulative revenue value that starts on or before `through` and is below the
+/// shorter one [`quarter`] would subtract from it: that quarter would be negative, which revenue
+/// is not (a component's year less the total's nine months, a shell's zero year less its
+/// successor's, a recast year less the original nine months, a successor's year less its
+/// predecessor's nine months in another basis). The quarter, and a TTM through it, is then
+/// missing.
+fn drop_negative_quarters(v: &mut BTreeMap<(NaiveDate, NaiveDate), f64>, through: NaiveDate) {
     let bad: Vec<_> = v
         .iter()
-        .filter(|&(&(s, e), x)| days(e, s) > 100 && shorter(v, s, e).is_some_and(|(_, y)| *x < y))
+        .filter(|&(&(s, e), x)| {
+            s <= through && days(e, s) > 100 && shorter(v, s, e).is_some_and(|(_, y)| *x < y)
+        })
         .map(|(k, _)| *k)
         .collect();
     for k in bad {
@@ -362,11 +370,6 @@ fn merged_view(
         }
     }
     out
-}
-
-/// [`ttm_of`] one tag's values as known at `asof`.
-fn ttm(facts: &[Fact], pe: NaiveDate, asof: NaiveDate) -> Option<f64> {
-    ttm_of(&view(facts, asof), pe)
 }
 
 /// Sum of the four consecutive discrete quarters ending at `pe` (ends three months apart, give
@@ -437,11 +440,16 @@ fn ratio(a: Option<f64>, b: Option<f64>) -> Option<f64> {
 /// The `fundamentals` rows of one filer, one per periodic filing with at least one fact,
 /// filed on or before `today`, ordered by filing date. A row's own values come from `facts`, the
 /// filer's own; its TTMs read `history` (`facts`, or their [`union`] with a predecessor filer's).
+/// `succession` is the latest spell end of the filer's predecessors. A row whose period ends by
+/// then is the pre-succession registrant's (a shell, a legal acquirer): its TTMs read `facts`.
+/// A later row's revenue TTM refuses a negative quarter derived from a cumulative value that
+/// starts by then: its two figures can come from two filers in two bases (CLNY's FY2016).
 #[must_use]
 pub fn rows(
     filings: &[Filing],
     facts: &Facts,
     history: &Facts,
+    succession: Option<NaiveDate>,
     today: NaiveDate,
 ) -> (Vec<Row>, Dropped) {
     let mut dropped = Dropped::default();
@@ -464,6 +472,10 @@ pub fn rows(
             continue;
         };
         let annual = form.starts_with("10-K");
+        let (history, through) = match succession {
+            Some(e) if pe <= e => (facts, None),
+            s => (history, s),
+        };
         let mut r = Row {
             accession: f.accession.clone(),
             filing_date: f.filing_date,
@@ -493,24 +505,33 @@ pub fn rows(
                 "LiabilitiesAndStockholdersEquity-StockholdersEquity".into(),
             );
         }
-        let flow = |tag: &str| {
+        let flow = |tag: &str, revenue: bool| {
             let v = facts.get(tag)?;
             let (x, d) = primary_flow(v, f, pe, annual)?;
             let t = if annual {
                 Some(x)
             } else {
-                history.get(tag).and_then(|h| ttm(h, pe, f.filing_date))
+                history.get(tag).and_then(|h| {
+                    let mut v = view(h, f.filing_date);
+                    if let Some(e) = through.filter(|_| revenue) {
+                        drop_negative_quarters(&mut v, e);
+                    }
+                    ttm_of(&v, pe)
+                })
             };
             Some((x, d, t))
         };
         for (field, tags) in FLOWS {
-            if let Some((t, (x, d, tt))) = tags.iter().find_map(|t| flow(t).map(|v| (*t, v))) {
+            let revenue = *field == "revenues";
+            if let Some((t, (x, d, tt))) =
+                tags.iter().find_map(|t| flow(t, revenue).map(|v| (*t, v)))
+            {
                 // The winning tag alone may lack four quarters (a tag switch): then take them from
                 // the field's tags, one tag per period, and no revenue quarter below zero.
                 let tt = tt.or_else(|| {
                     let mut v = merged_view(history, tags, f.filing_date);
-                    if *field == "revenues" {
-                        drop_negative_quarters(&mut v);
+                    if revenue {
+                        drop_negative_quarters(&mut v, NaiveDate::MAX);
                     }
                     ttm_of(&v, pe)
                 });
@@ -526,8 +547,10 @@ pub fn rows(
             }
         }
         if !r.values.contains_key("gross_profit")
-            && let (Some(rev), Some((c, _, ct))) =
-                (r.values.get("revenues").copied(), flow("CostOfRevenue"))
+            && let (Some(rev), Some((c, _, ct))) = (
+                r.values.get("revenues").copied(),
+                flow("CostOfRevenue", false),
+            )
         {
             r.values.insert("gross_profit", rev - c);
             r.tag_used.insert(
@@ -799,7 +822,7 @@ mod tests {
     #[test]
     fn quarters_ttm_prior_and_amendments() {
         let (fs, facts) = sample();
-        let (rows, dropped) = rows(&fs, &facts, &facts, d("2026-01-01"));
+        let (rows, dropped) = rows(&fs, &facts, &facts, None, d("2026-01-01"));
         let by = |a: &str| rows.iter().find(|r| r.accession == a).unwrap();
         assert_eq!(rows.len(), 6, "the 8-K is not periodic");
         assert_eq!(dropped, Dropped::default());
@@ -860,7 +883,7 @@ mod tests {
             ]}}},
         }});
         let facts = parse_facts(&body);
-        let (rows, _) = rows(&filings(&subs), &facts, &facts, d("2026-01-01"));
+        let (rows, _) = rows(&filings(&subs), &facts, &facts, None, d("2026-01-01"));
         let got: Vec<(f64, &str, Option<NaiveDate>)> = rows
             .iter()
             .map(|r| {
@@ -886,12 +909,12 @@ mod tests {
     #[test]
     fn future_and_untagged_filings_are_dropped() {
         let (fs, facts) = sample();
-        let (rows, dropped) = rows(&fs, &facts, &facts, d("2024-12-01"));
+        let (rows, dropped) = rows(&fs, &facts, &facts, None, d("2024-12-01"));
         assert_eq!(rows.len(), 4);
         assert_eq!(dropped.future, 2);
         let mut fs = fs;
         fs[0].accession = "untagged".into();
-        let (_, dropped) = super::rows(&fs, &facts, &facts, d("2026-01-01"));
+        let (_, dropped) = super::rows(&fs, &facts, &facts, None, d("2026-01-01"));
         assert_eq!(dropped.no_facts, 1);
     }
 
@@ -946,6 +969,7 @@ mod tests {
             &one_10q("2018-05-01", "2018-03-31"),
             &facts,
             &facts,
+            None,
             d("2026-01-01"),
         );
         assert_eq!(rows.len(), 1);
@@ -968,6 +992,7 @@ mod tests {
             &one_10q("2015-11-02", "2015-09-30"),
             own,
             history,
+            None,
             d("2026-01-01"),
         );
         assert_eq!(rows.len(), 1);
@@ -1047,6 +1072,23 @@ mod tests {
         );
         assert_eq!(u.len(), 3);
         assert!(u["Revenues"].windows(2).all(|w| w[0].filed <= w[1].filed));
+    }
+
+    #[test]
+    fn a_periodic_reports_figure_wins_a_same_day_tie() {
+        // PNFP's shape: on the day of its 10-K the filer also files an 8-K with another figure
+        // for the year, second in the JSON.
+        let fact = |val: f64, form: &str| {
+            json!({
+                "start": "2025-01-01", "end": "2025-12-31", "val": val, "accn": form,
+                "filed": "2026-03-02", "form": form,
+            })
+        };
+        let facts = parse_facts(&json!({"facts": {"us-gaap": {"NetIncomeLoss": {"units": {
+            "USD": [fact(641.0, "10-K"), fact(791.0, "8-K")],
+        }}}}}));
+        let v = view(&facts["NetIncomeLoss"], d("2026-03-02"));
+        assert_eq!(v.values().collect::<Vec<_>>(), [&641.0]);
     }
 
     #[test]
